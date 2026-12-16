@@ -4,7 +4,8 @@
 链路: CH340 虚拟串口 COM3 / 115200 / 8N1
 协议: Grbl 风格逐行 ASCII，行尾 \n，每条指令设备回 ok\r\n（严格一问一答）
 坐标: 绝对坐标 G90，单位 mm
-落笔 Z=0.0 / 抬笔 Z=6.0，Z 轴速度 F10000，写字速度 F8000
+抬笔 Z=0.0 / 落笔 Z=6.0（抓包实测：76 条 G0 空移全在 Z0.0，3810 条 G1 画线全在 Z6.0），
+Z 轴速度 F10000，写字速度 F8000
 """
 from dataclasses import dataclass
 from typing import List, Tuple
@@ -16,8 +17,8 @@ Point = Tuple[float, float]
 class MotionConfig:
     """运动参数，与软件配置对应（Grbl.json / settings.json）"""
     feed: float = 8000.0       # 写字/移动速度 <- settings.json feedRate
-    z_up: float = 6.0          # 抬笔高度   <- Grbl.json zOn
-    z_down: float = 0.0        # 落笔高度   <- Grbl.json zOff
+    z_up: float = 0.0          # 抬笔高度   <- Grbl.json zOff（抓包：空移时 Z=0.0）
+    z_down: float = 6.0        # 落笔高度   <- Grbl.json zOn （抓包：画线时 Z=6.0）
     z_speed: float = 10000.0   # Z 轴速度   <- Grbl.json zSpeed
 
 
@@ -39,12 +40,12 @@ def absolute() -> str:
 
 
 def pen_up(cfg: MotionConfig) -> str:
-    """抬笔：G1G90 Z6.0F10000"""
+    """抬笔：G1G90 Z0.0F10000（zOff）"""
     return "G1G90 Z%sF%s" % (zfmt(cfg.z_up), fmt(cfg.z_speed))
 
 
 def pen_down(cfg: MotionConfig) -> str:
-    """落笔：G1G90 Z0.0F10000"""
+    """落笔：G1G90 Z6.0F10000（zOn）"""
     return "G1G90 Z%sF%s" % (zfmt(cfg.z_down), fmt(cfg.z_speed))
 
 

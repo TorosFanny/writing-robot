@@ -13,7 +13,7 @@ import gcode
 import paths
 import serial_ctl
 from gcode import MotionConfig, Stroke, strokes_to_gcode
-from gfont import Layout, text_to_strokes
+from gfont import (Layout, missing_chars, text_to_strokes, text_to_strokes_multi)
 
 FAILED = []
 
@@ -43,6 +43,9 @@ class _FakeFont:
             return _FakeGlyph([[(0.0, 10.0), (20.0, 10.0)]])
         return None
 
+    def has(self, ch):
+        return self.glyph(ch) is not None
+
     def missing(self, text):
         return [c for c in text if c not in ("\n", " ", "\t") and self.glyph(c) is None]
 
@@ -54,20 +57,66 @@ class _FakeFont:
     width = 100.0
 
 
+class _FakeFont2(_FakeFont):
+    """第二套替身字体：字形不同，另有一个独有的字"""
+
+    def __init__(self):
+        self.glyphs = {ord("一"): 1, ord("二"): 1}
+
+    def glyph(self, ch):
+        if ch == "一":
+            return _FakeGlyph([[(0.0, 40.0), (60.0, 40.0)]])   # 与字体1明显不同
+        if ch == "二":
+            return _FakeGlyph([[(0.0, 20.0), (20.0, 20.0)]])
+        return None
+
+
+class _FakeFontT(_FakeFont):
+    """上下不对称字形：用来验证 Y 方向不被翻转。
+
+    字形是「⊥」的镜像 —— 一个横在**顶部**、竖朝下的「T」。
+    字体内部坐标 y 向下为正：横的 y 小（靠上），竖的末端 y 大（靠下）。
+    若排版把 Y 翻转了，输出会变成「⊥」（横跑到底部）。
+    """
+
+    def __init__(self):
+        self.glyphs = {ord("丁"): 1}
+
+    def glyph(self, ch):
+        if ch == "丁":
+            return _FakeGlyph([
+                [(0.0, -90.0), (100.0, -90.0)],     # 顶部横（y 最小 = 最上）
+                [(50.0, -90.0), (50.0, 70.0)],      # 竖，朝下延伸到 y 最大
+            ])
+        return None
+
+
 def test_gcode():
     print("[gcode]")
     cfg = MotionConfig()
-    check("pen_up", gcode.pen_up(cfg) == "G1G90 Z6.0F10000", gcode.pen_up(cfg))
-    check("pen_down", gcode.pen_down(cfg) == "G1G90 Z0.0F10000", gcode.pen_down(cfg))
+    # 抓包实测：空移(G0)全在 Z0.0，画线(G1)全在 Z6.0 → 抬笔 Z0.0 / 落笔 Z6.0
+    check("pen_up", gcode.pen_up(cfg) == "G1G90 Z0.0F10000", gcode.pen_up(cfg))
+    check("pen_down", gcode.pen_down(cfg) == "G1G90 Z6.0F10000", gcode.pen_down(cfg))
     check("rapid_to", gcode.rapid_to(60.086, 132.557, cfg) == "G0 X60.086Y132.557F8000",
           gcode.rapid_to(60.086, 132.557, cfg))
     check("home", gcode.home() == "G90G0 X0Y0.", gcode.home())
 
     s = Stroke([(0.0, 0.0), (1.0, 0.0)])
     lines = strokes_to_gcode([s], cfg, step=0.0, go_home=True)
-    check("flow", lines == ["G90", "G1G90 Z6.0F10000", "G0 X0Y0F8000",
-                            "G1G90 Z0.0F10000", "G1 X1Y0F8000",
-                            "G1G90 Z6.0F10000", "G90G0 X0Y0."], str(lines))
+    check("flow", lines == ["G90", "G1G90 Z0.0F10000", "G0 X0Y0F8000",
+                            "G1G90 Z6.0F10000", "G1 X1Y0F8000",
+                            "G1G90 Z0.0F10000", "G90G0 X0Y0."], str(lines))
+    # 空移必须在抬笔状态、画线必须在落笔状态
+    z = None
+    ok = True
+    for ln in lines:
+        if " Z" in ln:
+            z = ln.split("Z")[1].split("F")[0]
+        elif ln.startswith("G0") and z != "0.0":
+            ok = False
+        elif ln.startswith("G1 ") and z != "6.0":
+            ok = False
+    check("抬笔空移/落笔画线", ok)
     rs = Stroke([(0.0, 0.0), (1.0, 0.0)]).resample(0.25)
     check("resample", len(rs.points) == 5, str(rs.points))
 
@@ -78,6 +127,81 @@ def test_layout():
     check("stroke count", len(strokes) == 2, str(len(strokes)))
     check("line break moves y", strokes[1].points[0][1] > strokes[0].points[0][1],
           str(strokes))
+
+
+def test_orientation():
+    """坐标系方向：字体内部 y 向下为正，机器 y 也向下为正 —— **不许翻转**。
+
+    早期版本多做了一次 y 翻转，导致预览里文字上下颠倒（用户实测反馈）。
+    抓包依据：第一行 Y≈130 / 第二行 ≈142 / 第三行 ≈151，书写顺序自上而下。
+    """
+    print("[坐标方向]")
+    lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, tracking=1.0, line_height=14.0)
+    st = text_to_strokes("丁", _FakeFontT(), lay)
+    check("两笔", len(st) == 2, str(len(st)))
+    top_bar, stem = st[0], st[1]
+    # 顶部横的 y 必须小于竖的末端 y（横在上方）
+    check("Y 不翻转：横在上、竖朝下",
+          top_bar.points[0][1] < stem.points[-1][1],
+          "横 y=%.3f 竖末 y=%.3f" % (top_bar.points[0][1], stem.points[-1][1]))
+    # X 也不翻转：横从左到右，竖在横的中点
+    check("X 不翻转：横左端在竖左侧",
+          top_bar.points[0][0] < stem.points[0][0] < top_bar.points[-1][0],
+          "横 %.3f~%.3f 竖 x=%.3f" % (top_bar.points[0][0], top_bar.points[-1][0],
+                                     stem.points[0][0]))
+    # 字框顶端对齐 origin_y
+    check("字顶对齐 origin_y", abs(top_bar.points[0][1] - lay.origin_y) < 1e-6,
+          str(top_bar.points[0][1]))
+
+
+def test_fit_page():
+    print("[页面自动排版]")
+    lay = Layout.fit_page(page_w=35.0, page_h=27.0, lines=2, margin=0.0, fill=0.75,
+                          tracking=1.0, origin_x=50.0, origin_y=128.0)
+    check("行距 = 页高/行数", abs(lay.line_height - 13.5) < 1e-9, str(lay.line_height))
+    check("字高 = 行距*比例", abs(lay.size - 10.125) < 1e-9, str(lay.size))
+    check("可用行宽", abs(lay.page_width - 35.0) < 1e-9, str(lay.page_width))
+    check("每行字数", lay.chars_per_line == 3, str(lay.chars_per_line))
+
+    lay2 = Layout.fit_page(page_w=35.0, page_h=27.0, lines=2, margin=2.0, fill=0.75,
+                           tracking=1.0, origin_x=50.0, origin_y=128.0)
+    check("页边距生效", abs(lay2.origin_x - 52.0) < 1e-9 and
+          abs(lay2.page_width - 31.0) < 1e-9, "%s %s" % (lay2.origin_x, lay2.page_width))
+
+    # 自动换行：一行放不下时折到下一行，且不越过右边界
+    wrap = Layout(size=10.0, origin_x=0.0, origin_y=0.0, line_height=14.0,
+                  page_width=25.0)
+    st = text_to_strokes("一一一一一", _FakeFont(), wrap)
+    xs = [p[0] for s in st for p in s.points]
+    rows = set(round(s.points[0][1], 3) for s in st if s.points)
+    check("自动换行产生多行", len(rows) >= 2, str(rows))
+    check("不越过页面右边界", max(xs) <= 25.0 + 1e-6, str(max(xs)))
+
+
+def test_multi_font():
+    print("[多字体混排]")
+    f1, f2 = _FakeFont(), _FakeFont2()
+    lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, line_height=14.0)
+
+    st = text_to_strokes_multi("一一", [f1, f2], lay, mode="rotate")
+    check("轮换：两字两笔", len(st) == 2, str(len(st)))
+    # 字体1 的 y 来自 fy=10，字体2 来自 fy=40 → 归一化后 y 明显不同
+    check("相邻字用了不同字体", abs(st[0].points[0][1] - st[1].points[0][1]) > 1e-6,
+          "%s %s" % (st[0].points[0][1], st[1].points[0][1]))
+
+    one = text_to_strokes_multi("一一", [f1, f2], lay, mode="first")
+    check("仅第一个字体", len(one) == 2 and
+          abs(one[0].points[0][1] - one[1].points[0][1]) < 1e-6, str(one))
+
+    a = text_to_strokes_multi("一一一一", [f1, f2], lay, mode="random", seed=7)
+    b = text_to_strokes_multi("一一一一", [f1, f2], lay, mode="random", seed=7)
+    check("随机种子可复现", [s.points for s in a] == [s.points for s in b])
+
+    # 缺字回退：字体1 没有“二”，应自动用字体2
+    fb = text_to_strokes_multi("二", [f1, f2], lay, mode="rotate")
+    check("缺字回退到其它字体", len(fb) == 1, str(len(fb)))
+    check("合并缺字", missing_chars("一二三", [f1, f2]) == ["三"],
+          str(missing_chars("一二三", [f1, f2])))
 
 
 def test_error_classify():
@@ -134,11 +258,24 @@ def test_paths():
     check("等宽字体", isinstance(paths.monospace_font(), tuple))
 
 
+def test_self_port():
+    print("[本程序占用判定]")
+    # 自己连着的端口探测时必须报 self，而不是“被别的程序占用”。
+    # 只测这条短路分支（不会真的去开串口）。
+    st, msg = serial_ctl.probe_port_status("COM3", 115200, self_port="com3")
+    check("同端口 -> self", st == "self", "%s %s" % (st, msg))
+    check("不误报占用", "占用" not in msg, msg)
+
+
 def main():
     test_gcode()
     test_layout()
+    test_orientation()
+    test_fit_page()
+    test_multi_font()
     test_error_classify()
     test_port_names()
+    test_self_port()
     test_paths()
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))

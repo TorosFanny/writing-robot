@@ -4,36 +4,41 @@
 安全约定：
   * 启动时不连接串口，只有点击“连接”才打开。
   * 串口被任何程序占用时连接会失败，本程序不会抢占。
+  * 本程序自己连着的端口，再点“检测占用”会显示“本程序已连接”，不会误报占用。
   * 急停只停止队列并抬笔，不发软复位。
 """
 import os
 import queue
+import random
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import gcode
 import paths
 from gcode import MotionConfig, strokes_to_gcode
-from gfont import GFont, Layout, text_to_strokes
-from serial_ctl import (Controller, scan_ports, probe_port_status,
-                        describe_open_error, HAS_SERIAL)
+from gfont import GFont, Layout, missing_chars, text_to_strokes_multi
+from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
 APP_TITLE = "写字机器人控制台"
+
+# 混排模式：显示名 -> text_to_strokes_multi 的 mode
+MIX_MODES = [("轮换（相邻字不同）", "rotate"), ("随机", "random"), ("仅用第一个", "first")]
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1000x680")
-        self.minsize(900, 600)
+        self.geometry("1080x700")
+        self.minsize(960, 620)
 
         self.cfg = MotionConfig()
-        self.font: GFont = None
-        self.font_path = tk.StringVar()
+        self.fonts = []                 # 已加载的字体（可多套，用于混排）
         self.font_dir = tk.StringVar(value=paths.default_font_dir())
         self.strokes = []
         self.gcode_lines = []
+        self.layout = None              # 最近一次生成用的排版参数
+        self.page_rect = None           # 页面外框 (x0, y0, x1, y1)，机器坐标
         self._ev = queue.Queue()
 
         self.ctl = Controller(self._on_ctl_event)
@@ -72,9 +77,9 @@ class App(tk.Tk):
         nb = ttk.Notebook(self)
         self.nb = nb
         nb.pack(fill="both", expand=True, padx=10, pady=(0, 6))
-        self._build_tab_manual(nb)
         self._build_tab_write(nb)
         self._build_tab_font(nb)
+        self._build_tab_manual(nb)
         self._build_tab_log(nb)
 
         self.progress = ttk.Progressbar(self, maximum=100)
@@ -143,7 +148,7 @@ class App(tk.Tk):
 
         ttk.Label(right, foreground="#888", justify="left",
                   text="提示：坐标为绝对坐标(G90)，单位 mm。\n"
-                       "抓包实测：落笔 Z0.0 / 抬笔 Z6.0，写字 F8000。\n"
+                       "抓包实测：抬笔 Z0.0 / 落笔 Z6.0，写字 F8000。\n"
                        "不确定时先抬笔再点动，避免笔尖拖墨。").grid(
             row=len(rows) + 4, column=0, columnspan=2, sticky="w", pady=(14, 0))
 
@@ -156,28 +161,54 @@ class App(tk.Tk):
         left.pack(side="left", fill="y")
 
         ttk.Label(left, text="要写的文字:").pack(anchor="w")
-        self.text_box = tk.Text(left, width=30, height=8, wrap="char")
+        self.text_box = tk.Text(left, width=32, height=6, wrap="char")
         self.text_box.pack(fill="y", pady=4)
         self.text_box.insert("1.0", "你好")
 
-        grid = ttk.Frame(left)
-        grid.pack(fill="x", pady=6)
-        self.size_var = tk.DoubleVar(value=10.0)
+        page = ttk.LabelFrame(left, text="页面与排版（行距/字高自动计算）", padding=8)
+        page.pack(fill="x", pady=6)
+
+        # 默认值取自抓包实测范围：X≈50–85、Y≈128–155
         self.ox_var = tk.DoubleVar(value=50.0)
         self.oy_var = tk.DoubleVar(value=128.0)
+        self.pw_var = tk.DoubleVar(value=35.0)
+        self.ph_var = tk.DoubleVar(value=27.0)
+        self.margin_var = tk.DoubleVar(value=0.0)
+        self.lines_var = tk.IntVar(value=2)
+        self.fill_var = tk.DoubleVar(value=0.75)
         self.track_var = tk.DoubleVar(value=1.0)
-        self.lh_var = tk.DoubleVar(value=14.0)
         self.step_var = tk.DoubleVar(value=0.0)
-        for i, (label, var) in enumerate([
-            ("字高 mm", self.size_var),
-            ("起点 X", self.ox_var),
-            ("起点 Y", self.oy_var),
-            ("字间距", self.track_var),
-            ("行间距", self.lh_var),
+
+        rows = [
+            ("页面原点 X", self.ox_var),
+            ("页面原点 Y", self.oy_var),
+            ("页面宽 mm", self.pw_var),
+            ("页面高 mm", self.ph_var),
+            ("页边距 mm", self.margin_var),
+            ("总行数", self.lines_var),
+            ("字高占行距比例", self.fill_var),
+            ("字间距 mm", self.track_var),
             ("离散步长(0=不细分)", self.step_var),
-        ]):
-            ttk.Label(grid, text=label).grid(row=i, column=0, sticky="w", pady=2)
-            ttk.Entry(grid, textvariable=var, width=10).grid(row=i, column=1, padx=4)
+        ]
+        for i, (label, var) in enumerate(rows):
+            ttk.Label(page, text=label).grid(row=i, column=0, sticky="w", pady=1)
+            ttk.Entry(page, textvariable=var, width=10).grid(row=i, column=1, padx=4)
+            var.trace_add("write", lambda *_a: self._update_layout_info())
+
+        ttk.Label(page, text="字体混用:").grid(row=len(rows), column=0, sticky="w", pady=1)
+        self.mix_var = tk.StringVar(value=MIX_MODES[0][0])
+        ttk.Combobox(page, textvariable=self.mix_var, width=16, state="readonly",
+                     values=[m[0] for m in MIX_MODES]).grid(row=len(rows), column=1, padx=4)
+
+        ttk.Label(page, text="随机种子(0=每次不同)").grid(row=len(rows) + 1, column=0,
+                                                     sticky="w", pady=1)
+        self.seed_var = tk.IntVar(value=0)
+        ttk.Entry(page, textvariable=self.seed_var, width=10).grid(
+            row=len(rows) + 1, column=1, padx=4)
+
+        self.lbl_layout = ttk.Label(page, text="", foreground="#080", justify="left")
+        self.lbl_layout.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="w",
+                             pady=(6, 0))
 
         self.home_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(left, text="写完回原点", variable=self.home_var).pack(anchor="w",
@@ -191,7 +222,7 @@ class App(tk.Tk):
 
         right = ttk.Frame(f)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        ttk.Label(right, text="路径预览（俯视，Y 向下）").pack(anchor="w")
+        ttk.Label(right, text="页面预览（俯视，Y 向下；虚线框=页面范围）").pack(anchor="w")
         self.canvas = tk.Canvas(right, bg="white", highlightthickness=1,
                                 highlightbackground="#ccc")
         self.canvas.pack(fill="both", expand=True)
@@ -200,21 +231,15 @@ class App(tk.Tk):
         self.lbl_preview = ttk.Label(right, text="尚未生成", foreground="#666")
         self.lbl_preview.pack(anchor="w", pady=4)
 
+        self._update_layout_info()
+
     # ---------- 字体 ----------
     def _build_tab_font(self, nb):
         f = ttk.Frame(nb, padding=12)
         nb.add(f, text="  字体  ")
 
-        row = ttk.Frame(f)
-        row.pack(fill="x")
-        ttk.Label(row, text="gfont 文件:").pack(side="left")
-        ttk.Entry(row, textvariable=self.font_path).pack(side="left", fill="x",
-                                                        expand=True, padx=6)
-        ttk.Button(row, text="浏览...", command=self._pick_font).pack(side="left")
-        ttk.Button(row, text="加载", command=self._load_font).pack(side="left", padx=6)
-
         drow = ttk.Frame(f)
-        drow.pack(fill="x", pady=(8, 0))
+        drow.pack(fill="x")
         ttk.Label(drow, text="字体目录:").pack(side="left")
         ttk.Entry(drow, textvariable=self.font_dir).pack(side="left", fill="x",
                                                          expand=True, padx=6)
@@ -222,20 +247,49 @@ class App(tk.Tk):
         ttk.Button(drow, text="重新扫描", command=self._scan_font_dir).pack(side="left",
                                                                           padx=6)
 
-        self.lbl_font = ttk.Label(f, text="未加载字体", foreground="#666")
-        self.lbl_font.pack(anchor="w", pady=8)
+        mid = ttk.Frame(f)
+        mid.pack(fill="both", expand=True, pady=(8, 0))
 
-        ttk.Label(f, text="该目录下的字体（双击加载）:").pack(anchor="w")
-        self.font_list = tk.Listbox(f, height=8)
+        lcol = ttk.Frame(mid)
+        lcol.pack(side="left", fill="both", expand=True)
+        ttk.Label(lcol, text="目录里的字体（Ctrl/Shift 可多选；双击=加入混排）:").pack(anchor="w")
+        self.font_list = tk.Listbox(lcol, height=10, selectmode=tk.EXTENDED,
+                                    exportselection=False)
         self.font_list.pack(fill="both", expand=True, pady=4)
         self.font_list.bind("<Double-Button-1>", self._on_font_dblclick)
-        self._scan_font_dir()
+
+        lbtn = ttk.Frame(lcol)
+        lbtn.pack(fill="x")
+        ttk.Button(lbtn, text="加载选中（追加到混排）",
+                   command=self._load_selected).pack(side="left")
+        ttk.Button(lbtn, text="浏览文件...", command=self._pick_font).pack(side="left", padx=6)
+
+        rcol = ttk.Frame(mid)
+        rcol.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        ttk.Label(rcol, text="已加载的混排字体（按顺序）:").pack(anchor="w")
+        self.loaded_list = tk.Listbox(rcol, height=10, selectmode=tk.EXTENDED,
+                                      exportselection=False)
+        self.loaded_list.pack(fill="both", expand=True, pady=4)
+
+        rbtn = ttk.Frame(rcol)
+        rbtn.pack(fill="x")
+        ttk.Button(rbtn, text="移除选中", command=self._remove_loaded).pack(side="left")
+        ttk.Button(rbtn, text="清空", command=self._clear_loaded).pack(side="left", padx=6)
+        ttk.Button(rbtn, text="上移", command=lambda: self._move_loaded(-1)).pack(side="left")
+        ttk.Button(rbtn, text="下移", command=lambda: self._move_loaded(1)).pack(side="left",
+                                                                             padx=6)
+
+        self.lbl_font = ttk.Label(f, text="未加载字体", foreground="#666")
+        self.lbl_font.pack(anchor="w", pady=(8, 0))
 
         ttk.Label(f, foreground="#888", justify="left",
-                  text="说明：v5 gfont 的字形 ZIP 是明文，本程序直接解析，"
-                       "无需解密元数据。\n"
+                  text="说明：可同时加载多套 gfont，写字时按“字体混用”模式逐字切换，"
+                       "模仿人写字的字体变化。\n"
+                       "v5 gfont 的字形 ZIP 是明文，直接解析，无需解密元数据。\n"
                        "字体目录可用环境变量 %s 指定，或点“选择目录”记住到配置文件。"
                        % paths.ENV_FONT_DIR).pack(anchor="w", pady=6)
+
+        self._scan_font_dir()
 
     # ---------- 日志 ----------
     def _build_tab_log(self, nb):
@@ -294,7 +348,7 @@ class App(tk.Tk):
         self.ctl.connect(port, baud)
 
     def _check_busy(self):
-        """探测当前串口是否被其他程序占用（与具体软件无关）"""
+        """探测当前串口是否被其他程序占用（与具体软件无关；本程序自己连着的不算）"""
         port = self.port_var.get().strip()
         if not port:
             messagebox.showwarning("未选择串口", "请先选择串口")
@@ -303,9 +357,14 @@ class App(tk.Tk):
             baud = int(self.baud_var.get())
         except ValueError:
             baud = 115200
-        status, msg = probe_port_status(port, baud)
+        status, msg = probe_port_status(port, baud, self_port=self.ctl.connected_port)
         self.log("检测 %s：%s" % (port, msg))
-        if status == "free":
+        if status == "self":
+            self.lbl_status.config(text="● 本程序已连接 %s" % port, foreground="#080")
+            messagebox.showinfo("检测结果",
+                                "串口 %s 已由本程序连接，不是别的程序占用。\n"
+                                "要把串口让给别的软件，请先点“断开”。" % port)
+        elif status == "free":
             self.lbl_status.config(text="● %s 空闲" % port, foreground="#080")
             messagebox.showinfo("检测结果", "串口 %s 空闲可用。" % port)
         elif status == "busy":
@@ -391,103 +450,240 @@ class App(tk.Tk):
         if not sel:
             return
         name = self.font_list.get(sel[0])
-        self.font_path.set(os.path.join(self.font_dir.get().strip(), name))
-        self._load_font()
+        self._load_fonts([os.path.join(self.font_dir.get().strip(), name)])
+
+    def _load_selected(self):
+        sel = self.font_list.curselection()
+        if not sel:
+            messagebox.showwarning("字体", "请先在左侧列表里选中一个或多个字体")
+            return
+        d = self.font_dir.get().strip()
+        self._load_fonts([os.path.join(d, self.font_list.get(i)) for i in sel])
 
     def _pick_font(self):
         d = self.font_dir.get().strip()
-        path = filedialog.askopenfilename(
-            title="选择 gfont 字体",
+        picked = filedialog.askopenfilenames(
+            title="选择 gfont 字体（可多选）",
             initialdir=d if os.path.isdir(d) else ".",
             filetypes=[("gfont 字体", "*.gfont"), ("所有文件", "*.*")])
-        if path:
-            self.font_path.set(path)
-            self._load_font()
+        if picked:
+            self._load_fonts(list(picked))
 
-    def _load_font(self):
-        path = self.font_path.get().strip()
-        if not path or not os.path.isfile(path):
-            messagebox.showerror("字体", "文件不存在:\n%s" % path)
-            return
+    def _load_fonts(self, file_paths):
+        """加载一个或多个字体，追加到混排列表（已加载的跳过）"""
+        loaded, failed, skipped = [], [], []
+        have = {os.path.normcase(os.path.abspath(f.path)) for f in self.fonts}
+        for p in file_paths:
+            key = os.path.normcase(os.path.abspath(p))
+            if key in have:
+                skipped.append(os.path.basename(p))
+                continue
+            try:
+                font = GFont.load(p)
+            except Exception as e:
+                failed.append((os.path.basename(p), str(e)))
+                continue
+            self.fonts.append(font)
+            have.add(key)
+            loaded.append((os.path.basename(p), len(font.glyphs)))
+
+        self._refresh_loaded()
+        for name, n in loaded:
+            self.log("字体已加载: %s (%d 字形)" % (name, n))
+        if skipped:
+            self.log("已在混排列表中，跳过: %s" % ", ".join(skipped))
+        if failed:
+            self.log("[错误] 加载失败: " + "; ".join("%s(%s)" % x for x in failed))
+            messagebox.showerror("字体加载失败",
+                                 "\n".join("%s：%s" % x for x in failed))
+        elif not loaded and skipped:
+            messagebox.showinfo("字体", "选中的字体都已经在混排列表里了")
+
+    def _refresh_loaded(self):
+        self.loaded_list.delete(0, "end")
+        for f in self.fonts:
+            self.loaded_list.insert("end", "%s  (v%d, %d 字形)" % (
+                os.path.basename(f.path), f.version, len(f.glyphs)))
+        if not self.fonts:
+            self.lbl_font.config(text="未加载字体", foreground="#666")
+        else:
+            self.lbl_font.config(
+                text="混排字体 %d 套：%s" % (
+                    len(self.fonts),
+                    "、".join(os.path.basename(f.path) for f in self.fonts)),
+                foreground="#080")
+
+    def _remove_loaded(self):
+        for i in sorted(self.loaded_list.curselection(), reverse=True):
+            del self.fonts[i]
+        self._refresh_loaded()
+
+    def _clear_loaded(self):
+        self.fonts = []
+        self._refresh_loaded()
+
+    def _move_loaded(self, delta):
+        for i in self.loaded_list.curselection():
+            j = i + delta
+            if 0 <= j < len(self.fonts):
+                self.fonts[i], self.fonts[j] = self.fonts[j], self.fonts[i]
+                self._refresh_loaded()
+                self.loaded_list.selection_set(j)
+
+    # ---------- 排版 ----------
+    def _make_layout(self):
+        """按页面尺寸 + 行数生成排版参数；参数非法时返回 None"""
         try:
-            self.font = GFont.load(path)
-        except Exception as e:
-            self.font = None
-            self.lbl_font.config(text="加载失败: %s" % e, foreground="#c00")
-            messagebox.showerror("字体加载失败", str(e))
+            return Layout.fit_page(
+                page_w=float(self.pw_var.get()),
+                page_h=float(self.ph_var.get()),
+                lines=int(self.lines_var.get()),
+                margin=float(self.margin_var.get()),
+                fill=float(self.fill_var.get()),
+                tracking=float(self.track_var.get()),
+                origin_x=float(self.ox_var.get()),
+                origin_y=float(self.oy_var.get()))
+        except (ValueError, tk.TclError):
+            return None
+
+    def _update_layout_info(self):
+        lay = self._make_layout()
+        if lay is None:
+            self.lbl_layout.config(text="排版参数必须是数字", foreground="#c00")
             return
-        b = self.font.bbox
-        self.lbl_font.config(
-            text="已加载: %s\n版本 v%d | 字形 %d 个 | 字框 X[%.1f, %.1f] Y[%.1f, %.1f]" % (
-                os.path.basename(path), self.font.version, len(self.font.glyphs),
-                b[0], b[1], b[2], b[3]),
+        self.lbl_layout.config(
+            text="自动计算：行距 %.2f mm · 字高 %.2f mm · 每行约 %d 字" % (
+                lay.line_height, lay.size, lay.chars_per_line),
             foreground="#080")
-        self.log("字体已加载: %s (%d 字形)" % (os.path.basename(path), len(self.font.glyphs)))
+
+    def _mix_mode(self):
+        label = self.mix_var.get()
+        for text, mode in MIX_MODES:
+            if text == label:
+                return mode
+        return "rotate"
 
     # ---------- 写字 ----------
     def _generate(self, silent=False):
-        if self.font is None:
+        if not self.fonts:
             if not silent:
-                messagebox.showwarning("字体", "请先在“字体”页加载 gfont")
+                messagebox.showwarning("字体", "请先在“字体”页加载至少一套 gfont")
             return False
         text = self.text_box.get("1.0", "end").rstrip("\n")
         if not text.strip():
             if not silent:
                 messagebox.showwarning("文字", "请输入要写的文字")
             return False
-        missing = self.font.missing(text)
+        missing = missing_chars(text, self.fonts)
         if missing and not silent:
-            if not messagebox.askyesno("缺字", "字体缺少以下字符：%s\n仍要继续吗？" %
+            if not messagebox.askyesno("缺字", "所有字体都缺少以下字符：%s\n仍要继续吗？" %
                                        " ".join(missing)):
                 return False
+
+        layout = self._make_layout()
+        if layout is None:
+            messagebox.showerror("参数错误", "页面/排版参数必须是数字")
+            return False
         try:
-            layout = Layout(size=float(self.size_var.get()),
-                            origin_x=float(self.ox_var.get()),
-                            origin_y=float(self.oy_var.get()),
-                            tracking=float(self.track_var.get()),
-                            line_height=float(self.lh_var.get()))
             step = float(self.step_var.get())
+            want_lines = max(1, int(self.lines_var.get()))
+            margin = float(self.margin_var.get())
+            pw = float(self.pw_var.get())
+            ph = float(self.ph_var.get())
         except (ValueError, tk.TclError):
-            messagebox.showerror("参数错误", "排版参数必须是数字")
+            messagebox.showerror("参数错误", "页面/排版参数必须是数字")
             return False
 
-        self.strokes = text_to_strokes(text, self.font, layout)
+        seed = None
+        if self._mix_mode() == "random":
+            try:
+                s = int(self.seed_var.get())
+            except (ValueError, tk.TclError):
+                s = 0
+            seed = s if s > 0 else random.randint(1, 999999)
+
+        self.layout = layout
+        self.page_rect = (layout.origin_x - margin, layout.origin_y - margin,
+                          layout.origin_x - margin + pw, layout.origin_y - margin + ph)
+        self.strokes = text_to_strokes_multi(text, self.fonts, layout,
+                                             mode=self._mix_mode(), seed=seed)
         self.gcode_lines = strokes_to_gcode(self.strokes, self.cfg, step=step,
                                             go_home=self.home_var.get())
         self._draw_preview()
         self.after(60, self._draw_preview)   # 首次布局完成后再画一次
         npts = sum(len(s.points) for s in self.strokes)
+        used = self._count_lines(layout)
+        warn = ""
+        if used > want_lines:
+            warn = " | 文字超出 %d 行（实际 %d 行）" % (want_lines, used)
         self.lbl_preview.config(
-            text="笔画 %d 条 | 点 %d 个 | G-code %d 行%s" % (
-                len(self.strokes), npts, len(self.gcode_lines),
-                (" | 缺字: " + "".join(missing)) if missing else ""))
-        self.log("已生成: %d 笔 / %d 行 G-code" % (len(self.strokes), len(self.gcode_lines)))
+            text="笔画 %d 条 | 点 %d 个 | G-code %d 行 | 字体 %d 套%s%s" % (
+                len(self.strokes), npts, len(self.gcode_lines), len(self.fonts),
+                (" | 缺字: " + "".join(missing)) if missing else "", warn))
+        self.log("已生成: %d 笔 / %d 行 G-code（字高 %.2f mm，行距 %.2f mm%s）" % (
+            len(self.strokes), len(self.gcode_lines), layout.size, layout.line_height,
+            "，随机种子 %d" % seed if seed else ""))
         return True
+
+    def _count_lines(self, layout):
+        """实际用了几行（按笔画起点所在行号统计，同一行内笔画高度不同）"""
+        ys = [s.points[0][1] for s in self.strokes if s.points]
+        if not ys:
+            return 0
+        lh = max(1e-6, layout.line_height)
+        rows = set(int((y - layout.origin_y) / lh + 1e-6) for y in ys)
+        return len(rows)
 
     def _draw_preview(self):
         c = self.canvas
         c.delete("all")
-        if not self.strokes:
+        if not self.strokes and self.page_rect is None:
             return
-        xs = [p[0] for s in self.strokes for p in s.points]
-        ys = [p[1] for s in self.strokes for p in s.points]
-        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
         w = max(1, c.winfo_width())
         h = max(1, c.winfo_height())
         if w <= 2 or h <= 2:
             # 画布尚未完成布局，稍后由 <Configure> 重绘
             return
+
+        # 取景范围：页面框 + 笔画
+        xs = [p[0] for s in self.strokes for p in s.points]
+        ys = [p[1] for s in self.strokes for p in s.points]
+        if self.page_rect:
+            xs += [self.page_rect[0], self.page_rect[2]]
+            ys += [self.page_rect[1], self.page_rect[3]]
+        if not xs:
+            return
+        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+
         pad = 24
         sx = (w - 2 * pad) / max(1e-6, xmax - xmin)
         sy = (h - 2 * pad) / max(1e-6, ymax - ymin)
         sc = min(sx, sy)
         ox = pad + (w - 2 * pad - (xmax - xmin) * sc) / 2
         oy = pad + (h - 2 * pad - (ymax - ymin) * sc) / 2
+
+        def tx(x):
+            return ox + (x - xmin) * sc
+
+        def ty(y):
+            return oy + (y - ymin) * sc   # Y 向下，与机器一致
+
+        if self.page_rect and self.layout:
+            px0, py0, px1, py1 = self.page_rect
+            c.create_rectangle(tx(px0), ty(py0), tx(px1), ty(py1),
+                               outline="#bbb", dash=(4, 3))
+            # 每行的行底参考线
+            lay = self.layout
+            for i in range(max(1, int(self.lines_var.get()))):
+                y = lay.origin_y + i * lay.line_height + lay.size
+                c.create_line(tx(lay.origin_x), ty(y),
+                              tx(lay.origin_x + (lay.page_width or 0)), ty(y),
+                              fill="#eee")
         for s in self.strokes:
             pts = []
             for (x, y) in s.points:
-                pts.append(ox + (x - xmin) * sc)
-                pts.append(oy + (y - ymin) * sc)   # Y 向下，与机器一致
+                pts.append(tx(x))
+                pts.append(ty(y))
             if len(pts) >= 4:
                 c.create_line(*pts, fill="#1f6feb", width=1.5)
         c.create_text(8, 8, anchor="nw", fill="#666",

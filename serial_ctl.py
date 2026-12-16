@@ -141,10 +141,15 @@ def is_busy_error(exc: BaseException) -> bool:
     return classify_open_error(exc) == "busy"
 
 
-def probe_port_status(port: str, baud: int = 115200) -> Tuple[str, str]:
+def probe_port_status(port: str, baud: int = 115200,
+                      self_port: Optional[str] = None) -> Tuple[str, str]:
     """探测串口状态：尝试打开后立即关闭。
 
-    返回 (status, 说明文字)，status ∈ free / busy / permission / missing / error / nopyserial。
+    返回 (status, 说明文字)，status ∈
+    free / busy / permission / missing / self / error / nopyserial。
+
+    self_port: 本程序自己已经打开的端口名。命中时直接返回 "self"，
+    不会再去 open（否则会把自己判成"被别的程序占用"）。
 
     注意：会短暂打开串口；若设备空闲，这一下可能让部分主板复位（与正常连接同理，
     DTR 变化在 Linux/macOS 上同样会触发）。串口已被占用时 open 会直接失败，
@@ -152,6 +157,8 @@ def probe_port_status(port: str, baud: int = 115200) -> Tuple[str, str]:
     """
     if not HAS_SERIAL:
         return "nopyserial", "未安装 pyserial"
+    if self_port and _norm_port(self_port) == _norm_port(port):
+        return "self", "本程序已连接该串口"
     # 先看系统是否真的枚举到这个端口：Windows 上“不存在的 COM 口”同样报拒绝访问，
     # 只看异常分不出来；顺便避免去打开一个并不存在的设备。
     if not port_exists(port):
@@ -171,9 +178,10 @@ def probe_port_status(port: str, baud: int = 115200) -> Tuple[str, str]:
         return "error", "无法打开：%s" % e
 
 
-def probe_port(port: str, baud: int = 115200) -> Tuple[bool, str]:
+def probe_port(port: str, baud: int = 115200,
+               self_port: Optional[str] = None) -> Tuple[bool, str]:
     """探测串口是否可用（保留旧接口）：返回 (是否空闲可用, 说明文字)"""
-    status, msg = probe_port_status(port, baud)
+    status, msg = probe_port_status(port, baud, self_port)
     return status == "free", msg
 
 
@@ -205,6 +213,7 @@ class Controller:
         self._q: "queue.Queue" = queue.Queue()
         self._stop = threading.Event()
         self._port: Optional[object] = None
+        self._port_name: Optional[str] = None
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
@@ -225,6 +234,11 @@ class Controller:
     @property
     def connected(self) -> bool:
         return self._port is not None
+
+    @property
+    def connected_port(self) -> Optional[str]:
+        """本程序当前占用的端口名（未连接时为 None）"""
+        return self._port_name if self._port is not None else None
 
     def shutdown(self):
         self._stop.set()
@@ -286,12 +300,23 @@ class Controller:
                 if not HAS_SERIAL:
                     self._emit("error", "未安装 pyserial，请先安装: pip install pyserial")
                     continue
+                # 已经连着同一个端口：不要再去 open（那会把自己判成“被别的程序占用”）
+                if self._port is not None:
+                    if _norm_port(self._port_name or "") == _norm_port(port):
+                        self._emit("connected", self._port_name)
+                        self._emit("log", "已连接 %s，无需重复连接" % self._port_name)
+                    else:
+                        self._emit("error", "已连接 %s，请先断开再连接 %s"
+                                   % (self._port_name, port))
+                    continue
                 try:
                     self._port = serial.Serial(**_serial_kwargs(port, baud))
+                    self._port_name = port
                     self._emit("connected", port)
                     self._emit("log", "已打开串口 %s @ %d 8N1" % (port, baud))
                 except Exception as e:
                     self._port = None
+                    self._port_name = None
                     self._emit("error", describe_open_error(port, e))
 
             elif kind == "disconnect":
@@ -301,6 +326,7 @@ class Controller:
                     except Exception:
                         pass
                     self._port = None
+                self._port_name = None
                 self._stop.set()
                 self._emit("disconnected", None)
                 self._emit("log", "串口已断开")
@@ -337,7 +363,8 @@ class Controller:
                 self._stop.set()
                 if self._port is not None:
                     try:
-                        self._port.write(b"G1G90 Z6.0F10000\n")
+                        # 抬笔 = Z0.0（zOff）；抓包实测空移时 Z=0.0
+                        self._port.write(b"G1G90 Z0.0F10000\n")
                         self._port.flush()
                     except Exception:
                         pass
@@ -350,4 +377,5 @@ class Controller:
                     except Exception:
                         pass
                     self._port = None
+                self._port_name = None
                 break

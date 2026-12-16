@@ -19,6 +19,7 @@
 所以加载字体不需要解密，直接读 ZIP 即可。
 """
 import io
+import random
 import struct
 import zipfile
 from typing import Dict, List, Optional, Tuple
@@ -221,51 +222,175 @@ class GFont:
 
 
 class Layout:
-    """排版参数：把字体内部坐标映射到纸张 mm 坐标"""
+    """排版参数：把字体内部坐标映射到纸张 mm 坐标。
+
+    直接构造时可以手工给字高/行距；用 `Layout.fit_page()` 则按页面尺寸和行数自动算。
+    设置了 `page_width` 后，排版会自动换行（不超出页面右边距）。
+    """
 
     def __init__(self, size: float = 10.0, origin_x: float = 50.0,
                  origin_y: float = 128.0, tracking: float = 1.0,
-                 line_height: float = 14.0, char_width_ratio: float = 1.0):
+                 line_height: float = 14.0, char_width_ratio: float = 1.0,
+                 page_width: Optional[float] = None):
         self.size = size                      # 单字高度(mm)
         self.origin_x = origin_x              # 起始 X(mm)
         self.origin_y = origin_y              # 起始 Y(mm)
         self.tracking = tracking              # 字间距(mm)
         self.line_height = line_height        # 行间距(mm)
         self.char_width_ratio = char_width_ratio  # 字宽 = size * 该比例
+        self.page_width = page_width          # 可用行宽(mm)；None = 不自动换行
+
+    @classmethod
+    def fit_page(cls, page_w: float, page_h: float, lines: int = 1,
+                 margin: float = 0.0, fill: float = 0.75, tracking: float = 1.0,
+                 origin_x: float = 0.0, origin_y: float = 0.0,
+                 char_width_ratio: float = 1.0) -> "Layout":
+        """按页面尺寸 + 行数自动求行距与字高。
+
+        page_w / page_h : 页面宽高(mm)
+        lines           : 总行数（>=1）
+        margin          : 四周边距(mm)
+        fill            : 字高占行距的比例（0.75 左右观感最接近手写）
+        origin_x/y      : 页面左上角在机器坐标系里的位置
+        """
+        lines = max(1, int(lines))
+        usable_w = max(1e-6, page_w - 2.0 * margin)
+        usable_h = max(1e-6, page_h - 2.0 * margin)
+        line_height = usable_h / lines
+        size = line_height * fill
+        return cls(size=size,
+                   origin_x=origin_x + margin,
+                   origin_y=origin_y + margin,
+                   tracking=tracking,
+                   line_height=line_height,
+                   char_width_ratio=char_width_ratio,
+                   page_width=usable_w)
+
+    @property
+    def chars_per_line(self) -> int:
+        """每行大约能放几个字（按字宽 = size * char_width_ratio 估算）"""
+        if not self.page_width:
+            return 0
+        step = self.size * self.char_width_ratio + self.tracking
+        return max(1, int((self.page_width + self.tracking) // max(1e-6, step)))
+
+
+def _advance(layout: Layout) -> float:
+    return layout.size * layout.char_width_ratio + layout.tracking
+
+
+def _glyph_strokes(font: GFont, ch: str, cur_x: float, cur_y: float,
+                   size: float) -> List[Stroke]:
+    """把单个字形按给定字高放到 (cur_x, cur_y) 为左上角的位置"""
+    g = font.glyph(ch)
+    if g is None:
+        return []
+    xmin, xmax, ymin, ymax = font.bbox
+    scale = size / font.height
+    out = []
+    for poly in g.strokes:
+        pts = []
+        for (fx, fy) in poly:
+            # 字体内坐标 -> mm。**X、Y 都不翻转**：
+            #   字体内部坐标 y 向下为正（用「上」「下」「F」三个强不对称字形验证过，
+            #   不翻转时才是正确的字形），机器坐标系 y 同样向下为正
+            #   （抓包实测：第一行 Y≈130、第二行 ≈142、第三行 ≈151，书写顺序自上而下）。
+            #   两边方向一致，早期版本多做了一次 y 翻转，导致预览上下颠倒。
+            x = cur_x + (fx - xmin) * scale
+            y = cur_y + (fy - ymin) * scale
+            pts.append((x, y))
+        out.append(Stroke(pts))
+    return out
 
 
 def text_to_strokes(text: str, font: GFont, layout: Layout) -> List[Stroke]:
     """把文本渲染为笔画（mm 坐标），供 gcode.strokes_to_gcode 使用。
 
     字体内部坐标以字框归一化：y 向下为正（抓包坐标系 Y 增大向下）。
+    layout.page_width 有值时自动换行。
     """
-    xmin, xmax, ymin, ymax = font.bbox
-    h = font.height
-    scale = layout.size / h
-
     strokes: List[Stroke] = []
     cur_x = layout.origin_x
     cur_y = layout.origin_y
+    right = (layout.origin_x + layout.page_width) if layout.page_width else None
 
     for ch in text:
         if ch == "\n":
             cur_x = layout.origin_x
             cur_y += layout.line_height
             continue
+        if right is not None and cur_x > layout.origin_x and \
+                cur_x + layout.size * layout.char_width_ratio > right:
+            cur_x = layout.origin_x
+            cur_y += layout.line_height
         if ch in (" ", "\t"):
             cur_x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
             continue
-        g = font.glyph(ch)
-        if g is None:
-            cur_x += layout.size * layout.char_width_ratio + layout.tracking
-            continue
-        for poly in g.strokes:
-            pts = []
-            for (fx, fy) in poly:
-                # 字体内坐标 -> mm：x 右移，y 翻转（字体 y 向上，机器 y 向下）
-                x = cur_x + (fx - xmin) * scale
-                y = cur_y + (ymax - fy) * scale
-                pts.append((x, y))
-            strokes.append(Stroke(pts))
-        cur_x += layout.size * layout.char_width_ratio + layout.tracking
+        strokes.extend(_glyph_strokes(font, ch, cur_x, cur_y, layout.size))
+        cur_x += _advance(layout)
     return strokes
+
+
+def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
+                          mode: str = "rotate",
+                          seed: Optional[int] = None) -> List[Stroke]:
+    """多字体混排：逐字在多套字体间切换，模仿人写字的字体变化。
+
+    mode:
+      "first"  —— 只用第一套字体
+      "rotate" —— 逐字轮换（相邻字必然不同，观感最像换手）
+      "random" —— 随机挑（seed 可复现）
+    某套字体缺字时自动回退到有该字的字体。
+    """
+    fonts = [f for f in fonts if f is not None]
+    if not fonts:
+        return []
+    if len(fonts) == 1 or mode == "first":
+        return text_to_strokes(text, fonts[0], layout)
+
+    rnd = random.Random(seed)
+    strokes: List[Stroke] = []
+    cur_x = layout.origin_x
+    cur_y = layout.origin_y
+    right = (layout.origin_x + layout.page_width) if layout.page_width else None
+    idx = 0
+
+    for ch in text:
+        if ch == "\n":
+            cur_x = layout.origin_x
+            cur_y += layout.line_height
+            continue
+        if right is not None and cur_x > layout.origin_x and \
+                cur_x + layout.size * layout.char_width_ratio > right:
+            cur_x = layout.origin_x
+            cur_y += layout.line_height
+        if ch in (" ", "\t"):
+            cur_x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
+            continue
+
+        if mode == "random":
+            font = fonts[rnd.randrange(len(fonts))]
+        else:
+            font = fonts[idx % len(fonts)]
+            idx += 1
+        if not font.has(ch):
+            for alt in fonts:
+                if alt.has(ch):
+                    font = alt
+                    break
+
+        strokes.extend(_glyph_strokes(font, ch, cur_x, cur_y, layout.size))
+        cur_x += _advance(layout)
+    return strokes
+
+
+def missing_chars(text: str, fonts: List[GFont]) -> List[str]:
+    """多套字体合起来仍然缺的字符"""
+    fonts = [f for f in fonts if f is not None]
+    out = []
+    for ch in text:
+        if ch in ("\n", " ", "\t"):
+            continue
+        if not any(f.has(ch) for f in fonts) and ch not in out:
+            out.append(ch)
+    return out
