@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "writing-robot"
+version = "0.2.0"
+description = "写字机器人控制台：Grbl 风格 G-code 上位机，支持 gfont 单线字体"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "pyserial>=3.5",
+]
+
+[project.scripts]
+writing-robot = "app:main"
+
+[tool.setuptools]
+# 平铺模块布局（保持 运行.bat / run.sh 直接 python app.py 可用）
+py-modules = ["app", "gui", "gcode", "gfont", "paths", "serial_ctl"]

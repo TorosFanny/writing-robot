@@ -1,0 +1,4 @@
+# 仓库内统一用 LF，保证 Linux/Nix 下行为一致；Windows 批处理保留 CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.sh text eol=lf
