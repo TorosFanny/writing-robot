@@ -121,6 +121,31 @@ def test_gcode():
     rs = Stroke([(0.0, 0.0), (1.0, 0.0)]).resample(0.25)
     check("resample", len(rs.points) == 5, str(rs.points))
 
+    # 每笔只应有 2 条 Z（落笔 + 抬笔），外加开头 1 条起始抬笔 —— 与抓包一致
+    # （抓包 76 笔共 153 条 Z = 2×76 + 1；初版每笔 3 条，76 笔会发 228 条）
+    two = strokes_to_gcode([Stroke([(0.0, 0.0), (1.0, 0.0)]),
+                            Stroke([(2.0, 0.0), (3.0, 0.0)])], cfg, go_home=False)
+    zs = [ln for ln in two if " Z" in ln]
+    check("两笔共 5 条 Z（1 起始 + 每笔 2 条）", len(zs) == 5, "%d %s" % (len(zs), zs))
+    check("首条是抬笔", zs[0] == gcode.pen_up(cfg), zs[0])
+    check("笔画间不重复抬笔", zs[2] == gcode.pen_up(cfg) and zs[3] == gcode.pen_down(cfg),
+          str(zs))
+
+    # 折线简化：共线点应被合并，拐点必须保留
+    collinear = Stroke([(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.5, 0.0)])
+    check("共线点合并", len(collinear.simplify(0.01).points) == 2,
+          str(collinear.simplify(0.01).points))
+    corner = Stroke([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)])
+    check("拐点保留", len(corner.simplify(0.01).points) == 3,
+          str(corner.simplify(0.01).points))
+    check("容差 0 不简化", len(corner.simplify(0.0).points) == 3)
+    # 简化后形状误差不超过容差
+    arc = Stroke([(0.0, 0.0), (1.0, 0.02), (2.0, 0.0)])
+    check("小偏差被合并", len(arc.simplify(0.05).points) == 2,
+          str(arc.simplify(0.05).points))
+    check("大偏差保留", len(arc.simplify(0.005).points) == 3,
+          str(arc.simplify(0.005).points))
+
 
 def test_layout():
     print("[layout]")
@@ -294,6 +319,105 @@ def test_paginate():
     check("分页不丢字", joined == "一一一一一一", joined)
 
 
+def test_pause_resume():
+    """暂停/继续：用假串口验证「暂停时安全抬笔、恢复时重新落笔、不丢指令」。
+
+    假串口在第 gate_at 条指令处卡住，等测试线程置好暂停标志再放行，
+    这样暂停点是完全确定的。
+    """
+    print("[暂停/继续]")
+    import threading
+    import time
+
+    UP = "G1G90 Z0.0F10000"
+    DOWN = "G1G90 Z6.0F10000"
+
+    class _GatePort:
+        def __init__(self, gate_at):
+            self.sent = []
+            self._oks = []
+            self._gate_at = gate_at
+            self.gate = threading.Event()
+
+        def write(self, data):
+            while len(self.sent) >= self._gate_at and not self.gate.is_set():
+                time.sleep(0.005)
+            self.sent.append(data.decode("ascii", "ignore").strip())
+            self._oks.append(b"ok\r\n")
+
+        def flush(self):
+            pass
+
+        def read(self, n=1):
+            if not self._oks:
+                return b""
+            buf = self._oks[0]
+            out, self._oks[0] = buf[:n], buf[n:]
+            if not self._oks[0]:
+                self._oks.pop(0)
+            return out
+
+        def close(self):
+            pass
+
+    events = []
+    marks = {}
+    port = _GatePort(gate_at=3)
+
+    def cb(kind, payload):
+        events.append((kind, payload))
+        if kind in ("paused", "resumed"):
+            marks[kind] = list(port.sent)
+
+    ctl = serial_ctl.Controller(cb)
+    ctl._port = port
+    ctl._port_name = "FAKE"
+    # 第 3 条是落笔：暂停点正好落在「笔在纸上」的状态
+    lines = ["G90", UP, "G0 X0Y0F8000", DOWN, "G1 X1Y1F8000", "G1 X2Y2F8000"]
+    ctl.run(lines, "测试", pen_up_line=UP, pen_down_line=DOWN, z_down=6.0)
+
+    t0 = time.time()
+    while len(port.sent) < 3 and time.time() - t0 < 3:
+        time.sleep(0.005)
+    ctl.pause()
+    port.gate.set()
+
+    t0 = time.time()
+    while "paused" not in marks and time.time() - t0 < 3:
+        time.sleep(0.01)
+    check("进入暂停", "paused" in marks, str(events))
+    if "paused" in marks:
+        sent = marks["paused"]
+        check("暂停时先抬笔", sent[-1] == UP, sent[-3:])
+        n_at_pause = len(sent)
+        time.sleep(0.15)
+        check("暂停期间不再发送", len(port.sent) == n_at_pause,
+              "%d -> %d" % (n_at_pause, len(port.sent)))
+        ctl.resume()
+        t0 = time.time()
+        while "resumed" not in marks and time.time() - t0 < 3:
+            time.sleep(0.01)
+        if "resumed" in marks:
+            check("恢复时重新落笔", marks["resumed"][-1] == DOWN, marks["resumed"][-3:])
+        t0 = time.time()
+        while not any(k == "finished" for k, _ in events) and time.time() - t0 < 5:
+            time.sleep(0.01)
+        check("恢复后发完全部指令", any(k == "finished" for k, _ in events), str(events))
+        # 暂停额外插入 1 条抬笔 + 1 条落笔，其余指令一条不少
+        check("指令不丢", len(port.sent) == len(lines) + 2,
+              "%d vs %d" % (len(port.sent), len(lines) + 2))
+
+    # 笔状态跟踪
+    ctl._z_down = 6.0
+    ctl._track_pen(DOWN)
+    check("识别落笔", ctl._pen_down is True)
+    ctl._track_pen(UP)
+    check("识别抬笔", ctl._pen_down is False)
+    ctl._track_pen("G1 X1Y1F8000")
+    check("XY 指令不改变笔状态", ctl._pen_down is False)
+    ctl.shutdown()
+
+
 def main():
     test_gcode()
     test_layout()
@@ -304,6 +428,7 @@ def main():
     test_error_classify()
     test_port_names()
     test_self_port()
+    test_pause_resume()
     test_paths()
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))

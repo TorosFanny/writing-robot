@@ -19,6 +19,7 @@
 import errno
 import os
 import queue
+import re
 import threading
 import time
 from typing import List, Optional, Tuple
@@ -212,6 +213,11 @@ class Controller:
         self._on_event = on_event          # 回调: (kind, payload)
         self._q: "queue.Queue" = queue.Queue()
         self._stop = threading.Event()
+        self._pause = threading.Event()    # 置位 = 暂停发送
+        self._pen_down = False             # 当前笔是否处于落笔状态
+        self._z_down: Optional[float] = None
+        self._pen_up_line: Optional[str] = None
+        self._pen_down_line: Optional[str] = None
         self._port: Optional[object] = None
         self._port_name: Optional[str] = None
         self._thread = threading.Thread(target=self._worker, daemon=True)
@@ -222,13 +228,35 @@ class Controller:
         self._q.put(("connect", (port, baud)))
 
     def disconnect(self):
+        self._pause.clear()
         self._q.put(("disconnect", None))
 
-    def run(self, lines: List[str], label: str = "任务"):
-        self._q.put(("run", (lines, label)))
+    def run(self, lines: List[str], label: str = "任务",
+            pen_up_line: Optional[str] = None,
+            pen_down_line: Optional[str] = None,
+            z_down: Optional[float] = None):
+        """发送一批指令。
+
+        pen_up_line / pen_down_line / z_down 用于「暂停」时安全抬笔、恢复时重新落笔；
+        不传则暂停时只停止发送，不动笔。
+        """
+        self._q.put(("run", (lines, label, pen_up_line, pen_down_line, z_down)))
+
+    def pause(self):
+        """暂停：当前这条指令发完后停下；若笔在纸上会先抬笔"""
+        self._pause.set()
+
+    def resume(self):
+        """从暂停处继续"""
+        self._pause.clear()
+
+    @property
+    def paused(self) -> bool:
+        return self._pause.is_set()
 
     def emergency_stop(self):
         self._stop.set()
+        self._pause.clear()
         self._q.put(("estop", None))
 
     @property
@@ -242,6 +270,7 @@ class Controller:
 
     def shutdown(self):
         self._stop.set()
+        self._pause.clear()
         self._q.put(("shutdown", None))
 
     # ---------- 内部 ----------
@@ -290,6 +319,17 @@ class Controller:
                 raise IOError("设备返回错误: %s（指令: %s）" % (reply, line))
             # 其它应答（开机 banner 等）忽略，继续等 ok
 
+    def _track_pen(self, line: str):
+        """根据刚发出的指令更新「笔是否落着」的状态（供暂停时安全抬笔用）"""
+        if self._z_down is None:
+            return
+        m = re.search(r"Z(-?\d+(?:\.\d+)?)", line)
+        if m:
+            try:
+                self._pen_down = abs(float(m.group(1)) - self._z_down) < 1e-6
+            except ValueError:
+                pass
+
     def _worker(self):
         while True:
             kind, arg = self._q.get()
@@ -297,6 +337,7 @@ class Controller:
             if kind == "connect":
                 port, baud = arg
                 self._stop.clear()
+                self._pause.clear()
                 if not HAS_SERIAL:
                     self._emit("error", "未安装 pyserial，请先安装: pip install pyserial")
                     continue
@@ -332,8 +373,13 @@ class Controller:
                 self._emit("log", "串口已断开")
 
             elif kind == "run":
-                lines, label = arg
+                lines, label, up_line, down_line, z_down = arg
                 self._stop.clear()
+                self._pause.clear()
+                self._pen_up_line = up_line
+                self._pen_down_line = down_line
+                self._z_down = z_down
+                self._pen_down = False
                 total = len(lines)
                 done = 0
                 failed = False
@@ -345,8 +391,41 @@ class Controller:
                         self._emit("error", "未连接串口，无法发送")
                         failed = True
                         break
+
+                    # ---- 暂停：等 resume / 急停 / 断开 ----
+                    if self._pause.is_set():
+                        lifted = False
+                        if (self._pen_down and self._pen_up_line
+                                and self._port is not None):
+                            try:
+                                self._send_cmd(self._pen_up_line)
+                                self._pen_down = False
+                                lifted = True
+                            except Exception as e:
+                                self._emit("error", str(e))
+                                failed = True
+                                break
+                        self._emit("paused", (done, total, label))
+                        while (self._pause.is_set() and not self._stop.is_set()
+                               and self._port is not None):
+                            time.sleep(0.02)
+                        if self._stop.is_set() or self._port is None:
+                            self._emit("log", "暂停期间被中止，已发送 %d/%d 条" % (done, total))
+                            failed = True
+                            break
+                        if lifted and self._pen_down_line:
+                            try:
+                                self._send_cmd(self._pen_down_line)
+                                self._pen_down = True
+                            except Exception as e:
+                                self._emit("error", str(e))
+                                failed = True
+                                break
+                        self._emit("resumed", (done, total, label))
+
                     try:
                         self._send_cmd(line)
+                        self._track_pen(line)
                         done += 1
                         self._emit("progress", (done, total, label))
                     except Exception as e:
@@ -361,6 +440,8 @@ class Controller:
 
             elif kind == "estop":
                 self._stop.set()
+                self._pause.clear()
+                self._pen_down = False
                 if self._port is not None:
                     try:
                         # 抬笔 = Z0.0（zOff）；抓包实测空移时 Z=0.0
@@ -371,6 +452,8 @@ class Controller:
                 self._emit("log", "急停：已停止队列并尝试抬笔")
 
             elif kind == "shutdown":
+                self._stop.set()
+                self._pause.clear()
                 if self._port is not None:
                     try:
                         self._port.close()

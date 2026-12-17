@@ -93,26 +93,79 @@ class Stroke:
                 out.append((x0 + dx * t, y0 + dy * t))
         return Stroke(out)
 
+    def simplify(self, tol: float) -> "Stroke":
+        """Douglas–Peucker 折线简化：删掉偏离弦线不超过 tol(mm) 的中间点。
+
+        字体把一条直线/缓弧离散成很多点，机器每个拐点都要按 $11 拐角偏差减速；
+        合并共线点能显著减少指令数与减速次数，而形状误差 <= tol。
+        """
+        pts = self.points
+        if tol <= 0 or len(pts) < 3:
+            return Stroke(list(pts))
+        keep = [False] * len(pts)
+        keep[0] = keep[-1] = True
+        stack = [(0, len(pts) - 1)]
+        while stack:
+            a, b = stack.pop()
+            if b <= a + 1:
+                continue
+            ax, ay = pts[a]
+            bx, by = pts[b]
+            dx, dy = bx - ax, by - ay
+            length = (dx * dx + dy * dy) ** 0.5
+            dmax, idx = 0.0, -1
+            for i in range(a + 1, b):
+                px, py = pts[i]
+                if length < 1e-9:
+                    d = ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
+                else:
+                    d = abs(dy * px - dx * py + bx * ay - by * ax) / length
+                if d > dmax:
+                    dmax, idx = d, i
+            if dmax > tol and idx > 0:
+                keep[idx] = True
+                stack.append((a, idx))
+                stack.append((idx, b))
+        return Stroke([p for p, k in zip(pts, keep) if k])
+
 
 def strokes_to_gcode(strokes: List[Stroke], cfg: MotionConfig,
-                     step: float = 0.0, go_home: bool = True) -> List[str]:
+                     step: float = 0.0, go_home: bool = True,
+                     simplify: float = 0.0) -> List[str]:
     """把多条笔画转换为完整 G-code 指令序列。
 
     流程与抓包一致：
-      G90 → [ 抬笔 → G0 定位到起点 → 落笔 → 逐点 G1 → 抬笔 ] × N 笔 → 回原点
+      G90 → 抬笔 → [ G0 定位到起点 → 落笔 → 逐点 G1 → 抬笔 ] × N 笔 → 回原点
+
+    注意：抓包里每笔只有 2 条 Z 指令（落笔 + 抬笔），上一笔结尾的抬笔同时充当
+    下一笔的起始抬笔。这里用 pen_is_up 状态去重，避免每笔多发一条无意义的抬笔
+    （实测初版每笔 3 条 Z，白白多出 1/3 的 Z 指令与握手往返）。
+
+    step > 0     : 先按该间距细分（会增加指令数）
+    simplify > 0 : 先做折线简化（会减少指令数，形状误差 <= simplify mm）
     """
     lines = [absolute()]
+    pen_is_up = False
     for s in strokes:
-        pts = s.resample(step).points if step > 0 else s.points
+        if step > 0:
+            pts = s.resample(step).points
+        elif simplify > 0:
+            pts = s.simplify(simplify).points
+        else:
+            pts = s.points
         if len(pts) < 2:
             continue
-        lines.append(pen_up(cfg))
+        if not pen_is_up:
+            lines.append(pen_up(cfg))
+            pen_is_up = True
         x0, y0 = pts[0]
         lines.append(rapid_to(x0, y0, cfg))
         lines.append(pen_down(cfg))
+        pen_is_up = False
         for (x, y) in pts[1:]:
             lines.append(line_to(x, y, cfg))
         lines.append(pen_up(cfg))
+        pen_is_up = True
     if go_home:
         lines.append(home())
     return lines

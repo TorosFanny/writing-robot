@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
 """跨平台路径与用户配置（Windows / Linux / macOS 通用）。
 
-字体目录查找顺序：
-  1. 环境变量 WRITING_ROBOT_FONT_DIR
-  2. 用户配置文件里的 font_dir（界面里“选择目录”会写进去）
-  3. 程序同级 fonts/ 目录（绿色便携用法）
-  4. 用户数据目录（XDG / Application Support / %LOCALAPPDATA%）
-  5. 旧版 Windows 硬编码目录（存在才用，兼容老机器）
+字体目录：
+  * 默认 = 用户主目录（Linux/macOS 取环境变量 $HOME，Windows 取 %USERPROFILE%）
+  * 环境变量 WRITING_ROBOT_FONT_DIR 存在时优先使用
+  * 界面「字体」页里可以临时改成任意目录（仅本次运行有效）
 
 配置文件位置：
   Windows  %APPDATA%\\writing-robot\\config.json
@@ -34,7 +32,22 @@ def app_dir() -> str:
 
 
 def _home() -> str:
-    return os.path.expanduser("~")
+    return home_dir()
+
+
+def home_dir() -> str:
+    """用户主目录。
+
+    POSIX（Linux/macOS）上必须从环境变量 $HOME 取；Windows 上依次取
+    %USERPROFILE%、%HOMEDRIVE%%HOMEPATH%。都取不到时退回 expanduser("~")。
+    """
+    if IS_WINDOWS:
+        env = os.environ.get("USERPROFILE")
+        if not env:
+            env = (os.environ.get("HOMEDRIVE", "") + os.environ.get("HOMEPATH", "")) or None
+    else:
+        env = os.environ.get("HOME")
+    return env or os.path.expanduser("~")
 
 
 def config_dir() -> str:
@@ -89,9 +102,7 @@ def font_dir_candidates() -> list:
     env = os.environ.get(ENV_FONT_DIR)
     if env:
         out.append(env)
-    cfg_dir = load_config().get("font_dir")
-    if cfg_dir:
-        out.append(str(cfg_dir))
+    out.append(home_dir())                      # 默认：用户主目录
     out.append(os.path.join(app_dir(), "fonts"))
     out.append(os.path.join(data_dir(), "fonts"))
     out.append(LEGACY_FONT_DIR)
@@ -106,12 +117,14 @@ def font_dir_candidates() -> list:
 
 
 def default_font_dir() -> str:
-    """返回第一个真实存在的字体目录；都不存在时返回用户数据目录下的 fonts"""
-    cands = font_dir_candidates()
-    for p in cands:
-        if os.path.isdir(p):
-            return p
-    return os.path.join(data_dir(), "fonts")
+    """默认字体目录 = 用户主目录（Linux 上取 $HOME）。
+
+    环境变量 WRITING_ROBOT_FONT_DIR 存在时优先用它。
+    """
+    env = os.environ.get(ENV_FONT_DIR)
+    if env:
+        return env
+    return home_dir()
 
 
 def monospace_font() -> tuple:

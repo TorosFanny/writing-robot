@@ -22,8 +22,8 @@ from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
 APP_TITLE = "写字机器人控制台"
 
-# 混排模式：显示名 -> text_to_strokes_multi 的 mode
-MIX_MODES = [("轮换（相邻字不同）", "rotate"), ("随机", "random"), ("仅用第一个", "first")]
+# 字体混用固定为随机：逐字在已加载的多套字体间随机挑选，模仿人写字的字体变化
+MIX_MODE = "random"
 
 
 class App(tk.Tk):
@@ -42,6 +42,7 @@ class App(tk.Tk):
         self.page_idx = 0               # 当前预览的是第几页
         self._write_state = "idle"      # idle / writing / waiting / done
         self._write_page = 0            # 正在写/等待翻页的是第几页
+        self._paused = False            # 书写中是否被用户暂停
         self.layout = None              # 最近一次生成用的排版参数
         self.page_rect = None           # 页面外框 (x0, y0, x1, y1)，机器坐标
         self._ev = queue.Queue()
@@ -173,16 +174,17 @@ class App(tk.Tk):
         page = ttk.LabelFrame(left, text="页面与排版（行距/字高自动计算）", padding=8)
         page.pack(fill="x", pady=6)
 
-        # 默认值取自抓包实测范围：X≈50–85、Y≈128–155
-        self.ox_var = tk.DoubleVar(value=50.0)
-        self.oy_var = tk.DoubleVar(value=128.0)
-        self.pw_var = tk.DoubleVar(value=35.0)
-        self.ph_var = tk.DoubleVar(value=27.0)
+        # 默认值：页面原点 (0,0)、107×158 mm、边距 0、16 行、字间距 0
+        self.ox_var = tk.DoubleVar(value=0.0)
+        self.oy_var = tk.DoubleVar(value=0.0)
+        self.pw_var = tk.DoubleVar(value=107.0)
+        self.ph_var = tk.DoubleVar(value=158.0)
         self.margin_var = tk.DoubleVar(value=0.0)
-        self.lines_var = tk.IntVar(value=2)
+        self.lines_var = tk.IntVar(value=16)
         self.fill_var = tk.DoubleVar(value=0.75)
-        self.track_var = tk.DoubleVar(value=1.0)
+        self.track_var = tk.DoubleVar(value=0.0)
         self.step_var = tk.DoubleVar(value=0.0)
+        self.simp_var = tk.DoubleVar(value=0.05)
 
         rows = [
             ("页面原点 X", self.ox_var),
@@ -194,25 +196,21 @@ class App(tk.Tk):
             ("字高占行距比例", self.fill_var),
             ("字间距 mm", self.track_var),
             ("离散步长(0=不细分)", self.step_var),
+            ("折线简化容差 mm(0=不简化)", self.simp_var),
         ]
         for i, (label, var) in enumerate(rows):
             ttk.Label(page, text=label).grid(row=i, column=0, sticky="w", pady=1)
             ttk.Entry(page, textvariable=var, width=10).grid(row=i, column=1, padx=4)
             var.trace_add("write", lambda *_a: self._update_layout_info())
 
-        ttk.Label(page, text="字体混用:").grid(row=len(rows), column=0, sticky="w", pady=1)
-        self.mix_var = tk.StringVar(value=MIX_MODES[0][0])
-        ttk.Combobox(page, textvariable=self.mix_var, width=16, state="readonly",
-                     values=[m[0] for m in MIX_MODES]).grid(row=len(rows), column=1, padx=4)
-
-        ttk.Label(page, text="随机种子(0=每次不同)").grid(row=len(rows) + 1, column=0,
+        ttk.Label(page, text="随机种子(0=每次不同)").grid(row=len(rows), column=0,
                                                      sticky="w", pady=1)
         self.seed_var = tk.IntVar(value=0)
         ttk.Entry(page, textvariable=self.seed_var, width=10).grid(
-            row=len(rows) + 1, column=1, padx=4)
+            row=len(rows), column=1, padx=4)
 
         self.lbl_layout = ttk.Label(page, text="", foreground="#080", justify="left")
-        self.lbl_layout.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="w",
+        self.lbl_layout.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w",
                              pady=(6, 0))
 
         self.home_var = tk.BooleanVar(value=True)
@@ -224,6 +222,9 @@ class App(tk.Tk):
         ttk.Button(btns, text="生成预览", command=self._generate).pack(side="left")
         self.btn_start = ttk.Button(btns, text="开始书写", command=self._start_write)
         self.btn_start.pack(side="left", padx=6)
+        self.btn_pause = ttk.Button(btns, text="暂停", command=self._toggle_pause,
+                                    state="disabled")
+        self.btn_pause.pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="导出 G-code", command=self._export).pack(side="left")
 
         # 翻页导航 + 继续书写（每页写完后等用户手动换纸）
@@ -311,10 +312,11 @@ class App(tk.Tk):
         self.lbl_font.pack(anchor="w", pady=(8, 0))
 
         ttk.Label(f, foreground="#888", justify="left",
-                  text="说明：可同时加载多套 gfont，写字时按“字体混用”模式逐字切换，"
+                  text="说明：可同时加载多套 gfont，写字时逐字随机挑选字体，"
                        "模仿人写字的字体变化。\n"
                        "v5 gfont 的字形 ZIP 是明文，直接解析，无需解密元数据。\n"
-                       "字体目录可用环境变量 %s 指定，或点“选择目录”记住到配置文件。"
+                       "默认字体目录是用户主目录（Linux 取 $HOME），"
+                       "可用环境变量 %s 或“选择目录”临时更改。"
                        % paths.ENV_FONT_DIR).pack(anchor="w", pady=6)
 
         self._scan_font_dir()
@@ -418,6 +420,7 @@ class App(tk.Tk):
         self.log(">>> 用户触发急停")
         if self._write_state in ("writing", "waiting"):
             self._write_state = "idle"
+            self._paused = False
             self.lbl_hint.config(text="已急停。确认无误后重新点“开始书写”。",
                                  foreground="#c00")
             self._update_nav()
@@ -471,12 +474,9 @@ class App(tk.Tk):
         if not chosen:
             return
         self.font_dir.set(chosen)
-        cfg = paths.load_config()
-        cfg["font_dir"] = chosen
-        saved = paths.save_config(cfg)
         self._scan_font_dir()
-        self.log("字体目录已设为 %s%s" % (chosen,
-                                        "（已写入 %s）" % saved if saved else "（写入配置失败）"))
+        self.log("字体目录已设为 %s（仅本次运行有效；默认目录是用户主目录 %s）"
+                 % (chosen, paths.home_dir()))
 
     def _on_font_dblclick(self, _evt=None):
         sel = self.font_list.curselection()
@@ -590,11 +590,7 @@ class App(tk.Tk):
             foreground="#080")
 
     def _mix_mode(self):
-        label = self.mix_var.get()
-        for text, mode in MIX_MODES:
-            if text == label:
-                return mode
-        return "rotate"
+        return MIX_MODE
 
     # ---------- 写字 ----------
     def _generate(self, silent=False):
@@ -627,28 +623,30 @@ class App(tk.Tk):
             margin = float(self.margin_var.get())
             pw = float(self.pw_var.get())
             ph = float(self.ph_var.get())
+            simp = max(0.0, float(self.simp_var.get()))
         except (ValueError, tk.TclError):
             messagebox.showerror("参数错误", "页面/排版参数必须是数字")
             return False
 
-        seed = None
-        if self._mix_mode() == "random":
-            try:
-                s = int(self.seed_var.get())
-            except (ValueError, tk.TclError):
-                s = 0
-            seed = s if s > 0 else random.randint(1, 999999)
+        # 字体混用固定为随机；种子 0 = 每次不同
+        try:
+            s = int(self.seed_var.get())
+        except (ValueError, tk.TclError):
+            s = 0
+        seed = s if s > 0 else random.randint(1, 999999)
 
         # 切页：每页 want_lines 行；分页规则与渲染完全一致，不会二次换行
         chunks = paginate_text(text, layout, want_lines)
         pages = []
+        raw_pts = 0
         for chunk in chunks:
             strokes = text_to_strokes_multi(chunk, self.fonts, layout,
                                             mode=self._mix_mode(), seed=seed)
             if not strokes:
                 continue
+            raw_pts += sum(len(s.points) for s in strokes)
             lines = strokes_to_gcode(strokes, self.cfg, step=step,
-                                     go_home=self.home_var.get())
+                                     go_home=self.home_var.get(), simplify=simp)
             pages.append({"text": chunk, "strokes": strokes, "gcode": lines})
 
         if not pages:
@@ -660,6 +658,7 @@ class App(tk.Tk):
                           layout.origin_x - margin + pw, layout.origin_y - margin + ph)
         self.pages = pages
         self._write_state = "idle"
+        self._paused = False
         self._write_page = 0
         self._show_page(0)
 
@@ -673,6 +672,9 @@ class App(tk.Tk):
         self.log("已生成 %d 页：共 %d 笔 / %d 行 G-code（字高 %.2f mm，行距 %.2f mm%s）" % (
             len(pages), total_strokes, total_lines, layout.size, layout.line_height,
             "，随机种子 %d" % seed if seed else ""))
+        if simp > 0:
+            self.log("折线简化容差 %.3f mm：原始点 %d → 精简后 %d 条 G1（少发 %d 条）" % (
+                simp, raw_pts, total_lines, max(0, raw_pts - total_lines)))
         return True
 
     def _show_page(self, idx):
@@ -712,6 +714,9 @@ class App(tk.Tk):
         self.btn_start.config(state="normal" if (n and idle) else "disabled")
         self.btn_cont.config(state="normal" if self._write_state == "waiting"
                              else "disabled")
+        writing = self._write_state == "writing"
+        self.btn_pause.config(state="normal" if writing else "disabled",
+                              text="继续" if (writing and self._paused) else "暂停")
 
     def _count_lines(self, layout):
         """当前页实际用了几行（按笔画起点所在行号统计）"""
@@ -811,14 +816,29 @@ class App(tk.Tk):
         """发送第 idx 页。发送期间锁定翻页按钮。"""
         self._write_page = idx
         self._write_state = "writing"
+        self._paused = False
         self._show_page(idx)          # 预览跟着跳到正在写的那页
         self.lbl_hint.config(text="正在书写第 %d / %d 页…" % (idx + 1, len(self.pages)),
                              foreground="#080")
         self.progress["value"] = 0
-        self.ctl.run(self.pages[idx]["gcode"], "第 %d 页" % (idx + 1))
+        self.ctl.run(self.pages[idx]["gcode"], "第 %d 页" % (idx + 1),
+                     pen_up_line=gcode.pen_up(self.cfg),
+                     pen_down_line=gcode.pen_down(self.cfg),
+                     z_down=self.cfg.z_down)
         self._update_nav()
         self.log("开始书写第 %d / %d 页（%d 条指令）" % (
             idx + 1, len(self.pages), len(self.pages[idx]["gcode"])))
+
+    def _toggle_pause(self):
+        """书写中暂停 / 从暂停处继续。暂停时若笔在纸上会先抬笔。"""
+        if self._write_state != "writing":
+            return
+        if not self._paused:
+            self.ctl.pause()
+            self.log(">>> 用户请求暂停")
+        else:
+            self.ctl.resume()
+            self.log(">>> 用户请求继续")
 
     def _on_page_finished(self):
         """一页写完：若还有下一页，等用户手动换纸后点“继续书写”。"""
@@ -873,9 +893,22 @@ class App(tk.Tk):
                     if self._write_state == "writing":
                         # 书写中断：整批停掉，避免自动接着写下一页
                         self._write_state = "idle"
+                        self._paused = False
                         self.lbl_hint.config(text="书写中断：%s\n请排查后重新点“开始书写”。"
                                                        % payload, foreground="#c00")
                         self._update_nav()
+                elif kind == "paused":
+                    self._paused = True
+                    self.lbl_hint.config(
+                        text="已暂停（已发 %d / %d 条，笔已抬起）。\n"
+                             "点“继续”从暂停处接着写。" % (payload[0], payload[1]),
+                        foreground="#b8860b")
+                    self._update_nav()
+                elif kind == "resumed":
+                    self._paused = False
+                    self.lbl_hint.config(text="继续书写第 %d / %d 页…" % (
+                        self._write_page + 1, len(self.pages)), foreground="#080")
+                    self._update_nav()
                 elif kind == "connected":
                     self.btn_conn.config(text="断开")
                     self.lbl_status.config(text="● 已连接 %s" % payload, foreground="#080")
@@ -884,6 +917,7 @@ class App(tk.Tk):
                     self.lbl_status.config(text="● 未连接", foreground="#b8860b")
                     if self._write_state in ("writing", "waiting"):
                         self._write_state = "idle"
+                        self._paused = False
                         self.lbl_hint.config(text="串口已断开，书写中止。", foreground="#c00")
                         self._update_nav()
                 elif kind == "progress":
@@ -891,6 +925,7 @@ class App(tk.Tk):
                     self.progress["value"] = done * 100.0 / max(1, total)
                 elif kind == "finished":
                     self.progress["value"] = 100
+                    self._paused = False
                     if self._write_state == "writing":
                         self._on_page_finished()
         except queue.Empty:
