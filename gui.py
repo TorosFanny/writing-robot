@@ -11,6 +11,7 @@
 import os
 import queue
 import random
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -31,6 +32,16 @@ MIX_MODE = "random"
 AUTO_CONNECT_DELAY_MS = 600
 AUTO_CONNECT_RETRIES = 5
 AUTO_CONNECT_RETRY_MS = 2000
+
+
+def fmt_duration(seconds) -> str:
+    """把秒数格式化成 mm:ss（超过 1 小时为 h:mm:ss）"""
+    sec = max(0, int(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return "%d:%02d:%02d" % (h, m, s)
+    return "%02d:%02d" % (m, s)
 
 
 class App(tk.Tk):
@@ -68,6 +79,11 @@ class App(tk.Tk):
         self._write_page = 0            # 正在写/等待翻页的是第几页
         self._write_start = 0           # 本轮书写的起始页（从当前预览页开始）
         self._paused = False            # 书写中是否被用户暂停
+        # 用时统计：当前页已用（暂停期间不计时）与上一页总用时
+        self._last_page_elapsed = None  # 上一页写完的用时（秒），None=还没写完过
+        self._cur_elapsed = 0.0         # 当前页已累计用时（秒）
+        self._timer_t0 = None           # 当前计时段起点（monotonic），暂停/停止时为 None
+        self._timer_job = None          # 定时刷新用时的 after 句柄
         self.layout = None              # 最近一次生成用的排版参数
         self.page_rect = None           # 页面外框 (x0, y0, x1, y1)，机器坐标
         self._ev = queue.Queue()
@@ -123,8 +139,13 @@ class App(tk.Tk):
         self._build_tab_manual(nb)
         self._build_tab_log(nb)
 
-        self.progress = ttk.Progressbar(self, maximum=100)
-        self.progress.pack(fill="x", padx=10, pady=(0, 8))
+        prog_row = ttk.Frame(self)
+        prog_row.pack(fill="x", padx=10, pady=(0, 8))
+        self.progress = ttk.Progressbar(prog_row, maximum=100)
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.lbl_time = ttk.Label(prog_row, text="", foreground="#555")
+        self.lbl_time.pack(side="left", padx=(10, 0))
+        self._update_time_label()
 
         # 任何可调参数变化都安排一次延迟保存；trace 可叠加，不影响布局刷新 trace
         for key in self.PERSIST_KEYS:
@@ -985,6 +1006,58 @@ class App(tk.Tk):
         c.create_text(8, 8, anchor="nw", fill="#666",
                       text="X %.1f~%.1f  Y %.1f~%.1f mm" % (xmin, xmax, ymin, ymax))
 
+    # ---------- 进度条用时统计 ----------
+    def _current_elapsed(self) -> float:
+        """当前页已用秒数（正在计时则加上本段已过时间）"""
+        e = self._cur_elapsed
+        if self._timer_t0 is not None:
+            e += time.monotonic() - self._timer_t0
+        return e
+
+    def _update_time_label(self):
+        if not hasattr(self, "lbl_time"):
+            return
+        last = ("上一页总用时 %s" % fmt_duration(self._last_page_elapsed)
+                if self._last_page_elapsed is not None else "上一页总用时 --:--")
+        cur = "本页已用 %s" % fmt_duration(self._current_elapsed())
+        self.lbl_time.config(text="%s ｜ %s" % (last, cur))
+
+    def _start_page_timer(self):
+        """新一页开始书写：当前页用时清零重新计时，上一页用时保留"""
+        self._cur_elapsed = 0.0
+        self._timer_t0 = time.monotonic()
+        self._update_time_label()
+        if self._timer_job is not None:
+            try:
+                self.after_cancel(self._timer_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._timer_job = self.after(200, self._tick_page_timer)
+
+    def _tick_page_timer(self):
+        self._timer_job = None
+        self._update_time_label()
+        if self._write_state == "writing":
+            self._timer_job = self.after(200, self._tick_page_timer)
+
+    def _pause_page_timer(self):
+        """暂停计时：把本段用时并入累计，计时起点清空"""
+        if self._timer_t0 is not None:
+            self._cur_elapsed += time.monotonic() - self._timer_t0
+            self._timer_t0 = None
+        self._update_time_label()
+
+    def _resume_page_timer(self):
+        if self._timer_t0 is None:
+            self._timer_t0 = time.monotonic()
+
+    def _finish_page_timer(self):
+        """一页写完：停止计时，并把本页总用时记为“上一页总用时”"""
+        self._pause_page_timer()
+        self._last_page_elapsed = self._cur_elapsed
+        self._update_time_label()
+        return self._cur_elapsed
+
     def _start_write(self):
         """从当前预览页开始书写（默认第 1 页）。
 
@@ -1004,6 +1077,10 @@ class App(tk.Tk):
         # 从当前预览页起写；page_idx 可能因翻页停在中途，先夹到合法范围
         start = clamp_start_page(self.page_idx, len(self.pages))
         self._write_start = start
+        # 新一轮书写：清掉上一轮留下的“上一页用时”
+        self._last_page_elapsed = None
+        self._cur_elapsed = 0.0
+        self._timer_t0 = None
         self._send_page(start)
 
     def _continue_write(self):
@@ -1030,6 +1107,7 @@ class App(tk.Tk):
         self.lbl_hint.config(text="正在书写第 %d / %d 页…" % (idx + 1, len(self.pages)),
                              foreground="#080")
         self.progress["value"] = 0
+        self._start_page_timer()
         self.ctl.run(self.pages[idx]["gcode"], "第 %d 页" % (idx + 1),
                      pen_up_line=gcode.pen_up(self.cfg),
                      pen_down_line=gcode.pen_down(self.cfg),
@@ -1052,13 +1130,15 @@ class App(tk.Tk):
     def _on_page_finished(self):
         """一页写完：若还有下一页，等用户手动换纸后点“继续书写”。"""
         done = self._write_page
+        elapsed = self._finish_page_timer()
         if done + 1 < len(self.pages):
             self._write_state = "waiting"
             self.lbl_hint.config(
-                text="第 %d 页已写完。\n请手动换纸/翻页，纸面就位后点“继续书写下一页”。"
-                     % (done + 1),
+                text="第 %d 页已写完（用时 %s）。\n请手动换纸/翻页，纸面就位后点“继续书写下一页”。"
+                     % (done + 1, fmt_duration(elapsed)),
                 foreground="#b8860b")
-            self.log("第 %d 页完成，等待换纸后点击“继续书写下一页”" % (done + 1))
+            self.log("第 %d 页完成，用时 %s，等待换纸后点击“继续书写下一页”"
+                     % (done + 1, fmt_duration(elapsed)))
         else:
             self._write_state = "done"
             written = done - self._write_start + 1
@@ -1069,8 +1149,10 @@ class App(tk.Tk):
             else:
                 scope = "第 %d~%d 页（共 %d 页）" % (
                     self._write_start + 1, done + 1, written)
-            self.lbl_hint.config(text="%s书写完成。" % scope, foreground="#080")
-            self.log("%s书写完成" % scope)
+            self.lbl_hint.config(text="%s书写完成（本页用时 %s）。"
+                                      % (scope, fmt_duration(elapsed)),
+                                 foreground="#080")
+            self.log("%s书写完成（本页用时 %s）" % (scope, fmt_duration(elapsed)))
         self._update_nav()
 
     def _export(self):
@@ -1115,11 +1197,13 @@ class App(tk.Tk):
                         # 书写中断：整批停掉，避免自动接着写下一页
                         self._write_state = "idle"
                         self._paused = False
+                        self._pause_page_timer()
                         self.lbl_hint.config(text="书写中断：%s\n请排查后重新点“开始书写”。"
                                                        % payload, foreground="#c00")
                         self._update_nav()
                 elif kind == "paused":
                     self._paused = True
+                    self._pause_page_timer()
                     self.lbl_hint.config(
                         text="已暂停（已发 %d / %d 条，笔已抬起）。\n"
                              "点“继续”从暂停处接着写。" % (payload[0], payload[1]),
@@ -1127,6 +1211,7 @@ class App(tk.Tk):
                     self._update_nav()
                 elif kind == "resumed":
                     self._paused = False
+                    self._resume_page_timer()
                     self.lbl_hint.config(text="继续书写第 %d / %d 页…" % (
                         self._write_page + 1, len(self.pages)), foreground="#080")
                     self._update_nav()
@@ -1141,6 +1226,7 @@ class App(tk.Tk):
                     if self._write_state in ("writing", "waiting"):
                         self._write_state = "idle"
                         self._paused = False
+                        self._pause_page_timer()
                         self.lbl_hint.config(text="串口已断开，书写中止。", foreground="#c00")
                         self._update_nav()
                 elif kind == "progress":
@@ -1171,7 +1257,7 @@ class App(tk.Tk):
             self._save_job = None
         self._save_ui_state()
         # 取消还没跑的定时器，避免窗口销毁后还去碰控件
-        for attr in ("_pump_id", "_auto_id"):
+        for attr in ("_pump_id", "_auto_id", "_timer_job"):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:
