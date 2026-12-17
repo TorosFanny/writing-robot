@@ -4,7 +4,10 @@
 字体目录：
   * 默认 = 用户主目录（Linux/macOS 取环境变量 $HOME，Windows 取 %USERPROFILE%）
   * 环境变量 WRITING_ROBOT_FONT_DIR 存在时优先使用
-  * 界面「字体」页里可以临时改成任意目录（仅本次运行有效）
+  * 界面「字体」页里改成的目录会记住（写入 config.json），下次启动自动沿用
+
+启动时的字体目录优先级：
+  上次记住的目录（且仍存在） > 环境变量 WRITING_ROBOT_FONT_DIR > 用户主目录
 
 配置文件位置：
   Windows  %APPDATA%\\writing-robot\\config.json
@@ -120,11 +123,65 @@ def default_font_dir() -> str:
     """默认字体目录 = 用户主目录（Linux 上取 $HOME）。
 
     环境变量 WRITING_ROBOT_FONT_DIR 存在时优先用它。
+    注意：这里只管“默认值”，不含“上次记住的选择”，启动时用 start_font_dir()。
     """
     env = os.environ.get(ENV_FONT_DIR)
     if env:
         return env
     return home_dir()
+
+
+CFG_KEY_FONT_DIR = "font_dir"
+CFG_KEY_PORT = "port"
+CFG_KEY_BAUD = "baud"
+CFG_KEY_AUTO_CONNECT = "auto_connect"
+
+
+def get_setting(key: str, default=None):
+    """读取配置里的单个键（缺失或为 None 时返回 default）"""
+    v = load_config().get(key, default)
+    return default if v is None else v
+
+
+def set_setting(key: str, value) -> Optional[str]:
+    """写入单个配置键，保留其它键；value 为 None 表示删除该键。
+
+    成功返回配置文件路径，失败返回 None（不致命）。
+    """
+    cfg = load_config()
+    if value is None:
+        cfg.pop(key, None)
+    else:
+        cfg[key] = value
+    return save_config(cfg)
+
+
+
+def remembered_font_dir() -> Optional[str]:
+    """上次在界面里选过的字体目录；不存在或已失效时返回 None"""
+    d = load_config().get(CFG_KEY_FONT_DIR)
+    if isinstance(d, str) and d.strip() and os.path.isdir(d.strip()):
+        return d.strip()
+    return None
+
+
+def remember_font_dir(d: str) -> Optional[str]:
+    """记住字体目录（合并写入 config.json，保留其它键）。
+
+    传入空串表示清除记忆，回到默认目录。成功返回配置文件路径，失败返回 None。
+    """
+    cfg = load_config()
+    d = (d or "").strip()
+    if d:
+        cfg[CFG_KEY_FONT_DIR] = d
+    else:
+        cfg.pop(CFG_KEY_FONT_DIR, None)
+    return save_config(cfg)
+
+
+def start_font_dir() -> str:
+    """启动时用的字体目录：上次记住的 > 环境变量 > 用户主目录"""
+    return remembered_font_dir() or default_font_dir()
 
 
 def monospace_font() -> tuple:

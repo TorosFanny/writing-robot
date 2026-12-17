@@ -2,8 +2,9 @@
 """tkinter 界面层（由 app.py 在无命令行参数时导入）。
 
 安全约定：
-  * 启动时不连接串口，只有点击“连接”才打开。
-  * 串口被任何程序占用时连接会失败，本程序不会抢占。
+  * 开机自动连接默认开启：启动后只做一次“打开串口”的尝试，不发送任何运动指令。
+  * 串口被任何程序占用时连接会失败，本程序不会抢占，也不会重试去抢，
+    只记日志并保持未连接，正在使用该串口的程序不受影响。
   * 本程序自己连着的端口，再点“检测占用”会显示“本程序已连接”，不会误报占用。
   * 急停只停止队列并抬笔，不发软复位。
 """
@@ -25,6 +26,12 @@ APP_TITLE = "写字机器人控制台"
 # 字体混用固定为随机：逐字在已加载的多套字体间随机挑选，模仿人写字的字体变化
 MIX_MODE = "random"
 
+# 开机自动连接：只在“还没枚举到串口”时重试（USB 刚开机还没识别出来），
+# 一旦端口存在就只试一次，失败不重试，避免打扰正在使用该串口的程序。
+AUTO_CONNECT_DELAY_MS = 600
+AUTO_CONNECT_RETRIES = 5
+AUTO_CONNECT_RETRY_MS = 2000
+
 
 class App(tk.Tk):
     def __init__(self):
@@ -35,7 +42,13 @@ class App(tk.Tk):
 
         self.cfg = MotionConfig()
         self.fonts = []                 # 已加载的字体（可多套，用于混排）
-        self.font_dir = tk.StringVar(value=paths.default_font_dir())
+        self.font_dir = tk.StringVar(value=paths.start_font_dir())
+        self.auto_conn_var = tk.BooleanVar(
+            value=bool(paths.get_setting(paths.CFG_KEY_AUTO_CONNECT, True)))
+        self._auto_conn_tried = False   # 本次启动是否已经自动试过连接
+        self._auto_conn_pending = False  # 自动连接的结果还没回来
+        self._pump_id = None             # 事件轮询的 after 句柄
+        self._auto_id = None             # 自动连接/重试的 after 句柄
         self.strokes = []               # 当前页的笔画（预览/导出用）
         self.gcode_lines = []           # 当前页的 G-code
         self.pages = []                 # 分页结果：[{text, strokes, gcode}]
@@ -51,29 +64,38 @@ class App(tk.Tk):
 
         self._build_ui()
         self._refresh_ports()
-        self.after(80, self._pump_events)
+        self._pump_id = self.after(80, self._pump_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.log("平台: %s | 配置: %s" % (paths.platform_label(), paths.config_file()))
-        self.log("字体目录: %s" % self.font_dir.get())
+        self.log("字体目录: %s%s" % (self.font_dir.get(),
+                                   "（上次记住的）"
+                                   if paths.remembered_font_dir() else "（默认）"))
+        if self.auto_conn_var.get():
+            self._auto_id = self.after(AUTO_CONNECT_DELAY_MS, self._auto_connect)
+        else:
+            self.log("开机自动连接已关闭，需要手动点“连接”。")
 
     # ================= UI =================
     def _build_ui(self):
         top = ttk.Frame(self, padding=(10, 8))
         top.pack(fill="x")
         ttk.Label(top, text="串口:").pack(side="left")
-        self.port_var = tk.StringVar()
+        self.port_var = tk.StringVar(value=str(paths.get_setting(paths.CFG_KEY_PORT, "")))
         self.port_cb = ttk.Combobox(top, textvariable=self.port_var, width=16,
                                     state="readonly")
         self.port_cb.pack(side="left", padx=4)
         ttk.Button(top, text="刷新", command=self._refresh_ports, width=6).pack(side="left")
         ttk.Label(top, text="  波特率:").pack(side="left")
-        self.baud_var = tk.StringVar(value="115200")
+        self.baud_var = tk.StringVar(
+            value=str(paths.get_setting(paths.CFG_KEY_BAUD, "115200")))
         ttk.Combobox(top, textvariable=self.baud_var, width=8, state="readonly",
                      values=["9600", "57600", "115200", "250000"]).pack(side="left", padx=4)
 
         self.btn_conn = ttk.Button(top, text="连接", command=self._toggle_connect, width=8)
         self.btn_conn.pack(side="left", padx=6)
         ttk.Button(top, text="检测占用", command=self._check_busy, width=9).pack(side="left")
+        ttk.Checkbutton(top, text="开机自动连接", variable=self.auto_conn_var,
+                        command=self._on_auto_conn_toggle).pack(side="left", padx=(8, 0))
         self.lbl_status = ttk.Label(top, text="● 未连接", foreground="#b8860b")
         self.lbl_status.pack(side="left", padx=8)
 
@@ -275,6 +297,7 @@ class App(tk.Tk):
         ttk.Button(drow, text="选择目录", command=self._pick_font_dir).pack(side="left")
         ttk.Button(drow, text="重新扫描", command=self._scan_font_dir).pack(side="left",
                                                                           padx=6)
+        ttk.Button(drow, text="默认目录", command=self._reset_font_dir).pack(side="left")
 
         mid = ttk.Frame(f)
         mid.pack(fill="both", expand=True, pady=(8, 0))
@@ -316,10 +339,12 @@ class App(tk.Tk):
                        "模仿人写字的字体变化。\n"
                        "v5 gfont 的字形 ZIP 是明文，直接解析，无需解密元数据。\n"
                        "默认字体目录是用户主目录（Linux 取 $HOME），"
-                       "可用环境变量 %s 或“选择目录”临时更改。"
+                       "用“选择目录”改过的目录会自动记住，下次启动沿用；"
+                       "点“默认目录”可恢复默认。\n"
+                       "环境变量 %s 只在没有记住的目录时生效。"
                        % paths.ENV_FONT_DIR).pack(anchor="w", pady=6)
 
-        self._scan_font_dir()
+        self._scan_font_dir(remember=False)
 
     # ---------- 日志 ----------
     def _build_tab_log(self, nb):
@@ -339,8 +364,11 @@ class App(tk.Tk):
     def _refresh_ports(self):
         ports = scan_ports()
         self.port_cb["values"] = ports
-        if ports and not self.port_var.get():
-            self.port_var.set(ports[0])
+        cur = self.port_var.get().strip()
+        if ports and (not cur or cur not in ports):
+            # 记住的端口还在就沿用，否则退回列表第一个（CH340 优先）
+            saved = str(paths.get_setting(paths.CFG_KEY_PORT, "")).strip()
+            self.port_var.set(saved if saved in ports else ports[0])
         if not ports:
             self.log("未发现串口" + ("" if HAS_SERIAL else "（pyserial 未安装）"))
 
@@ -358,9 +386,67 @@ class App(tk.Tk):
     def _require_conn(self):
         if not self.ctl.connected:
             messagebox.showwarning("未连接", "请先连接串口。\n"
-                                             "（本程序不会自动连接，避免影响正在使用该串口的程序）")
+                                             "（如果开机自动连接失败，多半是串口正被别的程序占用；"
+                                             "本程序不会抢占它）")
             return False
         return True
+
+    def _on_auto_conn_toggle(self):
+        on = bool(self.auto_conn_var.get())
+        paths.set_setting(paths.CFG_KEY_AUTO_CONNECT, on)
+        self.log("开机自动连接：%s" % ("已开启" if on else "已关闭"))
+        if on and not self.ctl.connected and not self._auto_conn_tried:
+            self._auto_id = self.after(200, self._auto_connect)
+
+    def _auto_connect(self, attempt=1):
+        """开机自动尝试连接一次。
+
+        只打开串口，不发送任何运动指令。端口被别的程序占用时 open 会失败，
+        此时不重试、不抢占，保持未连接。
+        """
+        if not self.auto_conn_var.get() or self.ctl.connected:
+            return
+        self._auto_conn_tried = True
+        if not HAS_SERIAL:
+            self.log("开机自动连接跳过：未安装 pyserial")
+            return
+
+        ports = scan_ports()
+        if not ports:
+            if attempt <= AUTO_CONNECT_RETRIES:
+                self.log("开机自动连接：还没发现串口，%d 秒后重试（%d/%d）"
+                         % (AUTO_CONNECT_RETRY_MS // 1000, attempt,
+                            AUTO_CONNECT_RETRIES))
+                self._auto_conn_tried = False
+                self._auto_id = self.after(AUTO_CONNECT_RETRY_MS,
+                                           lambda: self._auto_connect(attempt + 1))
+            else:
+                self.log("开机自动连接：仍未发现串口，已放弃。"
+                         "插好 USB 后点“刷新”再点“连接”。")
+            return
+
+        self.port_cb["values"] = ports
+        port = self.port_var.get().strip()
+        if port not in ports:
+            saved = str(paths.get_setting(paths.CFG_KEY_PORT, "")).strip()
+            port = saved if saved in ports else ports[0]
+            self.port_var.set(port)
+        try:
+            baud = int(self.baud_var.get())
+        except ValueError:
+            baud = 115200
+        self.log("开机自动连接：尝试 %s @ %d（只打开串口，不发送任何指令）" % (port, baud))
+        self._auto_conn_pending = True
+        self.ctl.connect(port, baud)
+
+    def _remember_port(self, port):
+        """连接成功后记住端口和波特率，下次开机自动连它"""
+        try:
+            baud = int(self.baud_var.get())
+        except ValueError:
+            baud = 115200
+        paths.set_setting(paths.CFG_KEY_PORT, str(port))
+        paths.set_setting(paths.CFG_KEY_BAUD, str(baud))
 
     def _toggle_connect(self):
         if self.ctl.connected:
@@ -457,7 +543,7 @@ class App(tk.Tk):
         self.ctl.run([line], "单条指令")
 
     # ---------- 字体 ----------
-    def _scan_font_dir(self):
+    def _scan_font_dir(self, remember=True):
         self.font_list.delete(0, "end")
         d = self.font_dir.get().strip()
         if not d or not os.path.isdir(d):
@@ -466,6 +552,17 @@ class App(tk.Tk):
         for name in sorted(os.listdir(d)):
             if name.lower().endswith(".gfont"):
                 self.font_list.insert("end", name)
+        if remember and d != (paths.remembered_font_dir() or ""):
+            # 手改输入框后点“重新扫描”也算一次选择，同样记住
+            self._remember_font_dir(d)
+
+    def _remember_font_dir(self, d):
+        """把当前字体目录写进用户配置（失败只记日志，不影响使用）"""
+        p = paths.remember_font_dir(d)
+        if p:
+            self.log("字体目录已记住：%s（%s）" % (d, p))
+        else:
+            self.log("字体目录未能写入配置（%s），本次仍然有效" % paths.config_file())
 
     def _pick_font_dir(self):
         d = self.font_dir.get().strip()
@@ -474,9 +571,18 @@ class App(tk.Tk):
         if not chosen:
             return
         self.font_dir.set(chosen)
-        self._scan_font_dir()
-        self.log("字体目录已设为 %s（仅本次运行有效；默认目录是用户主目录 %s）"
+        self._scan_font_dir(remember=False)
+        self._remember_font_dir(chosen)
+        self.log("字体目录已设为 %s，下次启动自动沿用（默认目录是用户主目录 %s）"
                  % (chosen, paths.home_dir()))
+
+    def _reset_font_dir(self):
+        """清除记住的目录，回到默认（环境变量 > 用户主目录）"""
+        paths.remember_font_dir("")
+        d = paths.default_font_dir()
+        self.font_dir.set(d)
+        self._scan_font_dir(remember=False)
+        self.log("字体目录已恢复默认：%s" % d)
 
     def _on_font_dblclick(self, _evt=None):
         sel = self.font_list.curselection()
@@ -890,6 +996,11 @@ class App(tk.Tk):
                 elif kind == "error":
                     self.log("[错误] " + str(payload))
                     self.lbl_status.config(text="● 出错", foreground="#c00")
+                    if self._auto_conn_pending:
+                        self._auto_conn_pending = False
+                        self.log("开机自动连接未成功，保持未连接。"
+                                 "不会重试，也不会去抢正在使用该串口的程序；"
+                                 "要连就手动点“连接”。")
                     if self._write_state == "writing":
                         # 书写中断：整批停掉，避免自动接着写下一页
                         self._write_state = "idle"
@@ -910,8 +1021,10 @@ class App(tk.Tk):
                         self._write_page + 1, len(self.pages)), foreground="#080")
                     self._update_nav()
                 elif kind == "connected":
+                    self._auto_conn_pending = False
                     self.btn_conn.config(text="断开")
                     self.lbl_status.config(text="● 已连接 %s" % payload, foreground="#080")
+                    self._remember_port(payload)
                 elif kind == "disconnected":
                     self.btn_conn.config(text="连接")
                     self.lbl_status.config(text="● 未连接", foreground="#b8860b")
@@ -930,9 +1043,23 @@ class App(tk.Tk):
                         self._on_page_finished()
         except queue.Empty:
             pass
-        self.after(80, self._pump_events)
+        if self.winfo_exists():
+            self._pump_id = self.after(80, self._pump_events)
 
     def _on_close(self):
+        # 输入框里手改过目录但没点“重新扫描”时，关闭前补记一次
+        d = self.font_dir.get().strip()
+        if d and os.path.isdir(d) and d != (paths.remembered_font_dir() or ""):
+            paths.remember_font_dir(d)
+        # 取消还没跑的定时器，避免窗口销毁后还去碰控件
+        for attr in ("_pump_id", "_auto_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except (tk.TclError, ValueError):
+                    pass
+                setattr(self, attr, None)
         self.ctl.shutdown()
         self.destroy()
 

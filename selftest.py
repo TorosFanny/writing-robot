@@ -284,6 +284,56 @@ def test_paths():
     check("等宽字体", isinstance(paths.monospace_font(), tuple))
 
 
+def test_font_dir_memory():
+    """字体目录记忆：记住 -> 启动沿用 -> 清除后回到默认，且不破坏其它配置键。"""
+    print("[字体目录记忆]")
+    import tempfile
+    old_dir, old_file = paths.config_dir, paths.config_file
+    tmp = tempfile.mkdtemp(prefix="wr-cfg-")
+    try:
+        paths.config_dir = lambda: tmp
+        paths.config_file = lambda: os.path.join(tmp, "config.json")
+
+        # 预先写一个其它键，确认记忆功能不会把它抹掉
+        paths.save_config({"baud": "115200"})
+        check("初始没有记忆", paths.remembered_font_dir() is None)
+        check("无记忆时启动用默认目录",
+              paths.start_font_dir() == paths.default_font_dir(),
+              paths.start_font_dir())
+
+        check("写入记忆成功", paths.remember_font_dir(tmp) is not None)
+        check("读回记忆", paths.remembered_font_dir() == tmp)
+        check("启动沿用记忆", paths.start_font_dir() == tmp, paths.start_font_dir())
+        check("其它配置键保留", paths.load_config().get("baud") == "115200")
+
+        # 不存在的目录不算记忆，避免下次启动指向空路径
+        paths.remember_font_dir(os.path.join(tmp, "no-such-dir"))
+        check("失效目录不算记忆", paths.remembered_font_dir() is None)
+
+        paths.remember_font_dir(tmp)
+        check("清除记忆", paths.remember_font_dir("") is not None)
+        check("清除后回到默认", paths.remembered_font_dir() is None)
+        check("清除后启动用默认",
+              paths.start_font_dir() == paths.default_font_dir())
+
+        # 单键读写（开机自动连接、端口、波特率用）
+        check("缺键用默认值",
+              paths.get_setting(paths.CFG_KEY_AUTO_CONNECT, True) is True)
+        paths.set_setting(paths.CFG_KEY_PORT, "COM3")
+        paths.set_setting(paths.CFG_KEY_BAUD, "115200")
+        paths.set_setting(paths.CFG_KEY_AUTO_CONNECT, False)
+        check("写入端口", paths.get_setting(paths.CFG_KEY_PORT) == "COM3")
+        check("写入波特率", paths.get_setting(paths.CFG_KEY_BAUD) == "115200")
+        check("关闭自动连接", paths.get_setting(paths.CFG_KEY_AUTO_CONNECT, True) is False)
+        check("单键写入不丢其它键", paths.load_config().get("baud") == "115200")
+        paths.set_setting(paths.CFG_KEY_PORT, None)
+        check("None 表示删除键", paths.get_setting(paths.CFG_KEY_PORT, "") == "")
+    finally:
+        paths.config_dir, paths.config_file = old_dir, old_file
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_self_port():
     print("[本程序占用判定]")
     # 自己连着的端口探测时必须报 self，而不是“被别的程序占用”。
@@ -430,6 +480,7 @@ def main():
     test_self_port()
     test_pause_resume()
     test_paths()
+    test_font_dir_memory()
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))
         return 1

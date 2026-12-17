@@ -27,7 +27,10 @@ def _cmd_info(_args) -> int:
     print("Python      : %s" % sys.version.split()[0])
     print("程序目录    : %s" % paths.app_dir())
     print("配置文件    : %s" % paths.config_file())
-    print("字体目录    : %s" % paths.default_font_dir())
+    print("字体目录    : %s" % paths.start_font_dir())
+    rem = paths.remembered_font_dir()
+    print("记住的目录  : %s" % (rem if rem else "（无，用默认）"))
+    print("默认目录    : %s" % paths.default_font_dir())
     print("字体目录候选: ")
     for p in paths.font_dir_candidates():
         print("  %s%s" % ("[存在] " if os.path.isdir(p) else "[无]   ", p))
