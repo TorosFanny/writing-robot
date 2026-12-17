@@ -13,8 +13,8 @@ import gcode
 import paths
 import serial_ctl
 from gcode import MotionConfig, Stroke, strokes_to_gcode
-from gfont import (Layout, missing_chars, paginate_text, text_to_strokes,
-                    text_to_strokes_multi)
+from gfont import (Layout, clamp_start_page, missing_chars, paginate_text,
+                    text_to_strokes, text_to_strokes_multi)
 
 FAILED = []
 
@@ -534,6 +534,19 @@ def test_pause_resume():
     ctl.shutdown()
 
 
+def test_start_page():
+    """从任意页开始书写：起点=当前预览页，且越界时夹到合法范围。"""
+    print("[任意页起写]")
+    check("从第1页起写", clamp_start_page(0, 5) == 0)
+    check("从第3页起写(索引2)", clamp_start_page(2, 5) == 2)
+    check("从最后一页起写", clamp_start_page(4, 5) == 4)
+    check("越界负数夹到第1页", clamp_start_page(-3, 5) == 0)
+    check("越界过大夹到最后一页", clamp_start_page(99, 5) == 4)
+    check("单页只能从第1页写", clamp_start_page(7, 1) == 0)
+    check("无页时起点为0", clamp_start_page(3, 0) == 0)
+    check("字符串页码可转换", clamp_start_page("2", 5) == 2)
+
+
 def main():
     test_gcode()
     test_layout()
@@ -547,6 +560,7 @@ def main():
     test_pause_resume()
     test_paths()
     test_font_dir_memory()  # 含界面配置(ui)读写自检
+    test_start_page()
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))
         return 1

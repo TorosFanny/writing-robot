@@ -17,7 +17,7 @@ from tkinter import ttk, filedialog, messagebox
 import gcode
 import paths
 from gcode import MotionConfig, strokes_to_gcode
-from gfont import (GFont, Layout, missing_chars, paginate_text,
+from gfont import (GFont, Layout, clamp_start_page, missing_chars, paginate_text,
                     text_to_strokes_multi)
 from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
@@ -66,6 +66,7 @@ class App(tk.Tk):
         self.page_idx = 0               # 当前预览的是第几页
         self._write_state = "idle"      # idle / writing / waiting / done
         self._write_page = 0            # 正在写/等待翻页的是第几页
+        self._write_start = 0           # 本轮书写的起始页（从当前预览页开始）
         self._paused = False            # 书写中是否被用户暂停
         self.layout = None              # 最近一次生成用的排版参数
         self.page_rect = None           # 页面外框 (x0, y0, x1, y1)，机器坐标
@@ -910,7 +911,10 @@ class App(tk.Tk):
                              else "disabled")
         self.btn_next.config(state="normal" if (n and idle and self.page_idx < n - 1)
                              else "disabled")
-        self.btn_start.config(state="normal" if (n and idle) else "disabled")
+        # 按钮上直接标出起点页，翻页时同步更新，明确“从当前页开始写”
+        start_label = ("开始书写（第 %d 页）" % (self.page_idx + 1)) if n else "开始书写"
+        self.btn_start.config(state="normal" if (n and idle) else "disabled",
+                              text=start_label)
         self.btn_cont.config(state="normal" if self._write_state == "waiting"
                              else "disabled")
         writing = self._write_state == "writing"
@@ -982,7 +986,11 @@ class App(tk.Tk):
                       text="X %.1f~%.1f  Y %.1f~%.1f mm" % (xmin, xmax, ymin, ymax))
 
     def _start_write(self):
-        """开始书写第 1 页。不弹确认框，直接开写。"""
+        """从当前预览页开始书写（默认第 1 页）。
+
+        用「上一页/下一页」翻到任意一页后点“开始书写”，即从那一页开始，
+        之后点“继续书写下一页”顺次往后。不弹确认框，直接开写。
+        """
         if not self._require_conn():
             return
         if not self._apply_cfg():
@@ -993,8 +1001,10 @@ class App(tk.Tk):
         if not self.pages:
             messagebox.showwarning("无内容", "没有可发送的指令")
             return
-        self._write_page = 0
-        self._send_page(0)
+        # 从当前预览页起写；page_idx 可能因翻页停在中途，先夹到合法范围
+        start = clamp_start_page(self.page_idx, len(self.pages))
+        self._write_start = start
+        self._send_page(start)
 
     def _continue_write(self):
         """用户手动换好纸后点这个，才写下一页。"""
@@ -1051,9 +1061,16 @@ class App(tk.Tk):
             self.log("第 %d 页完成，等待换纸后点击“继续书写下一页”" % (done + 1))
         else:
             self._write_state = "done"
-            self.lbl_hint.config(text="全部 %d 页书写完成。" % len(self.pages),
-                                 foreground="#080")
-            self.log("全部 %d 页书写完成" % len(self.pages))
+            written = done - self._write_start + 1
+            if self._write_start == 0:
+                scope = "全部 %d 页" % len(self.pages)
+            elif written == 1:
+                scope = "第 %d 页" % (done + 1)
+            else:
+                scope = "第 %d~%d 页（共 %d 页）" % (
+                    self._write_start + 1, done + 1, written)
+            self.lbl_hint.config(text="%s书写完成。" % scope, foreground="#080")
+            self.log("%s书写完成" % scope)
         self._update_nav()
 
     def _export(self):

@@ -536,3 +536,14 @@ def missing_chars(text: str, fonts: List[GFont]) -> List[str]:
         if not any(f.has(ch) for f in fonts) and ch not in out:
             out.append(ch)
     return out
+
+
+def clamp_start_page(cur_idx: int, page_count: int) -> int:
+    """把“从当前预览页开始写”的起点夹到合法范围 [0, page_count-1]。
+
+    允许用户从任意页起写：起点就是当前预览页，越界时夹回最后一页/第 1 页。
+    page_count <= 0 时返回 0（调用方会先拒绝无页的情况）。
+    """
+    if page_count <= 0:
+        return 0
+    return max(0, min(int(cur_idx), page_count - 1))
