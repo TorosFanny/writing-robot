@@ -93,6 +93,32 @@ class Stroke:
                 out.append((x0 + dx * t, y0 + dy * t))
         return Stroke(out)
 
+    def smooth(self, strength: float, iterations: int = 2) -> "Stroke":
+        """抑制手写字体笔画的高频抖动，让线条更平滑规整。
+
+        对内部点做拉普拉斯平滑：每个点向左右邻点的中点靠拢一点，
+        首尾端点保持不动，因此笔画长度与整体形状基本不变。
+        strength: 0 = 不平滑；越大越平滑（建议 0.2~0.5，过大笔画会缩水）。
+        iterations: 迭代次数，默认 2。
+        """
+        pts = self.points
+        n = len(pts)
+        if strength <= 0 or n < 3:
+            return Stroke(list(pts))
+        a = min(1.0, max(0.0, strength))
+        cur = list(pts)
+        for _ in range(max(1, int(iterations))):
+            out = [cur[0]]  # 起点不动
+            for i in range(1, n - 1):
+                x, y = cur[i]
+                lx, ly = cur[i - 1]
+                rx, ry = cur[i + 1]
+                mx, my = (lx + rx) / 2.0, (ly + ry) / 2.0
+                out.append((x + (mx - x) * a, y + (my - y) * a))
+            out.append(cur[-1])  # 终点不动
+            cur = out
+        return Stroke(cur)
+
     def simplify(self, tol: float) -> "Stroke":
         """Douglas–Peucker 折线简化：删掉偏离弦线不超过 tol(mm) 的中间点。
 
@@ -131,7 +157,7 @@ class Stroke:
 
 def strokes_to_gcode(strokes: List[Stroke], cfg: MotionConfig,
                      step: float = 0.0, go_home: bool = True,
-                     simplify: float = 0.0) -> List[str]:
+                     simplify: float = 0.0, smooth: float = 0.0) -> List[str]:
     """把多条笔画转换为完整 G-code 指令序列。
 
     流程与抓包一致：
@@ -141,18 +167,20 @@ def strokes_to_gcode(strokes: List[Stroke], cfg: MotionConfig,
     下一笔的起始抬笔。这里用 pen_is_up 状态去重，避免每笔多发一条无意义的抬笔
     （实测初版每笔 3 条 Z，白白多出 1/3 的 Z 指令与握手往返）。
 
-    step > 0     : 先按该间距细分（会增加指令数）
-    simplify > 0 : 先做折线简化（会减少指令数，形状误差 <= simplify mm）
+    smooth   > 0 : 先抑制笔画抖动（拉普拉斯平滑，首尾不动）
+    step     > 0 : 再按该间距细分（会增加指令数）
+    simplify > 0 : 再折线简化（减少指令数，形状误差 <= simplify mm）
     """
     lines = [absolute()]
     pen_is_up = False
     for s in strokes:
+        work = s.smooth(smooth) if smooth > 0 else s
         if step > 0:
-            pts = s.resample(step).points
+            pts = work.resample(step).points
         elif simplify > 0:
-            pts = s.simplify(simplify).points
+            pts = work.simplify(simplify).points
         else:
-            pts = s.points
+            pts = work.points
         if len(pts) < 2:
             continue
         if not pen_is_up:

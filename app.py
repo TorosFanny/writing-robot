@@ -83,7 +83,7 @@ def _cmd_render(args) -> int:
                     tracking=args.tracking, line_height=args.line_height)
     strokes = text_to_strokes(args.text, font, layout)
     lines = strokes_to_gcode(strokes, MotionConfig(), step=args.step,
-                             go_home=not args.no_home)
+                             go_home=not args.no_home, smooth=args.smooth)
     out = "\n".join(lines) + "\n"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
@@ -117,6 +117,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--line-height", type=float, default=14.0, help="行间距 mm，默认 14")
     p.add_argument("--step", type=float, default=0.0,
                    help="离散步长 mm，0 = 不细分（抓包实测约 0.082）")
+    p.add_argument("--smooth", type=float, default=0.0,
+                   help="笔画平滑强度 0~1，0 = 不平滑（手写抖动可用 0.3）")
     p.add_argument("--no-home", action="store_true", help="结尾不回原点")
     return p
 

@@ -41,7 +41,8 @@ class _FakeFont:
 
     def glyph(self, ch):
         if ch == "一":
-            return _FakeGlyph([[(0.0, 10.0), (20.0, 10.0)]])
+            # 字形墨迹占满字框宽度（与真实手写体一致）：bbox 宽 100 / 高 160
+            return _FakeGlyph([[(0.0, 10.0), (100.0, 10.0)]])
         return None
 
     def has(self, ch):
@@ -139,6 +140,16 @@ def test_gcode():
     check("拐点保留", len(corner.simplify(0.01).points) == 3,
           str(corner.simplify(0.01).points))
     check("容差 0 不简化", len(corner.simplify(0.0).points) == 3)
+
+    # 笔画平滑：抑制抖动，首尾端点不动
+    zig = Stroke([(0.0, 0.0), (1.0, 0.1), (2.0, -0.1), (3.0, 0.1), (4.0, 0.0)])
+    sm = zig.smooth(0.4)
+    check("平滑保留首尾", sm.points[0] == (0.0, 0.0) and sm.points[-1] == (4.0, 0.0),
+          str(sm.points))
+    old_amp = max(abs(p[1]) for p in zig.points[1:-1])
+    new_amp = max(abs(p[1]) for p in sm.points[1:-1])
+    check("平滑降低抖动幅度", new_amp < old_amp, "%.3f -> %.3f" % (old_amp, new_amp))
+    check("平滑强度 0 不变", zig.smooth(0.0).points == zig.points)
     # 简化后形状误差不超过容差
     arc = Stroke([(0.0, 0.0), (1.0, 0.02), (2.0, 0.0)])
     check("小偏差被合并", len(arc.simplify(0.05).points) == 2,
@@ -153,6 +164,19 @@ def test_layout():
     check("stroke count", len(strokes) == 2, str(len(strokes)))
     check("line break moves y", strokes[1].points[0][1] > strokes[0].points[0][1],
           str(strokes))
+
+    # 字间距 0 时按真实墨迹宽度紧贴：两字的墨迹首尾相接，无多余空隙
+    tight = text_to_strokes("一一", _FakeFont(),
+                            Layout(size=10.0, tracking=0.0, origin_x=0.0))
+    w1 = max(p[0] for p in tight[0].points)
+    w2 = min(p[0] for p in tight[1].points)
+    check("字间距0时墨迹紧贴", abs(w2 - w1) < 1e-6, "%.3f vs %.3f" % (w1, w2))
+    # 字间距 2mm 时两字间隙正好 2mm
+    gap = text_to_strokes("一一", _FakeFont(),
+                          Layout(size=10.0, tracking=2.0, origin_x=0.0))
+    g1 = max(p[0] for p in gap[0].points)
+    g2 = min(p[0] for p in gap[1].points)
+    check("字间距2mm间隙正确", abs((g2 - g1) - 2.0) < 1e-6, "%.3f" % (g2 - g1))
 
 
 def test_orientation():
@@ -354,29 +378,34 @@ def test_self_port():
 
 
 def test_paginate():
-    """分页：每页固定行数，且分页后再渲染不会二次换行。"""
+    """分页：每页固定行数，且分页后再渲染不会二次换行。
+
+    分页须传入 fonts，才能与渲染用同一套「逐字墨迹宽度」定位。
+    """
     print("[分页]")
-    # 页面宽 25mm、字高 10mm、字间距 1mm -> 每行 2 个字
+    f = _FakeFont()
     lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, tracking=1.0,
                  line_height=14.0, page_width=25.0)
-    pages = paginate_text("一一一一一一", lay, lines_per_page=2)
-    check("每页 2 行 x 2 字 = 4 字 -> 2 页", len(pages) == 2, str(pages))
-    check("页内字符数正确", len(pages[0].replace("\n", "")) == 4, pages[0])
+    # 每行 3 个字（字宽约 6.25mm + 字间距 1mm），每页 2 行 = 6 字
+    text = "一" * 12
+    pages = paginate_text(text, lay, lines_per_page=2, fonts=[f])
+    check("每页 2 行 x 3 字 = 6 字 -> 2 页", len(pages) == 2, str(pages))
+    check("页内字符数正确", len(pages[0].replace("\n", "")) == 6, pages[0])
 
     # 关键：分页后的每一页单独渲染，行数不得超出 lines_per_page
     for i, chunk in enumerate(pages):
-        st = text_to_strokes(chunk, _FakeFont(), lay)
+        st = text_to_strokes(chunk, f, lay)
         rows = set(int((s.points[0][1] - lay.origin_y) / lay.line_height + 1e-6)
                    for s in st if s.points)
         check("第 %d 页不超 2 行" % (i + 1), len(rows) <= 2, str(rows))
 
     # 显式换行也参与分行
-    p2 = paginate_text("一\n一\n一\n一", lay, lines_per_page=2)
+    p2 = paginate_text("一\n一\n一\n一", lay, lines_per_page=2, fonts=[f])
     check("显式换行分页", len(p2) == 2, str(p2))
 
     # 全部内容不丢：分页后字符总数 = 原文
     joined = "".join(pages).replace("\n", "")
-    check("分页不丢字", joined == "一一一一一一", joined)
+    check("分页不丢字", joined == text, joined)
 
 
 def test_pause_resume():

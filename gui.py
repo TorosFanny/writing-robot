@@ -207,6 +207,7 @@ class App(tk.Tk):
         self.track_var = tk.DoubleVar(value=0.0)
         self.step_var = tk.DoubleVar(value=0.0)
         self.simp_var = tk.DoubleVar(value=0.05)
+        self.smooth_var = tk.DoubleVar(value=0.3)
 
         rows = [
             ("页面原点 X", self.ox_var),
@@ -219,6 +220,7 @@ class App(tk.Tk):
             ("字间距 mm", self.track_var),
             ("离散步长(0=不细分)", self.step_var),
             ("折线简化容差 mm(0=不简化)", self.simp_var),
+            ("笔画平滑(0=不平滑)", self.smooth_var),
         ]
         for i, (label, var) in enumerate(rows):
             ttk.Label(page, text=label).grid(row=i, column=0, sticky="w", pady=1)
@@ -730,6 +732,7 @@ class App(tk.Tk):
             pw = float(self.pw_var.get())
             ph = float(self.ph_var.get())
             simp = max(0.0, float(self.simp_var.get()))
+            smooth = min(1.0, max(0.0, float(self.smooth_var.get())))
         except (ValueError, tk.TclError):
             messagebox.showerror("参数错误", "页面/排版参数必须是数字")
             return False
@@ -741,8 +744,9 @@ class App(tk.Tk):
             s = 0
         seed = s if s > 0 else random.randint(1, 999999)
 
-        # 切页：每页 want_lines 行；分页规则与渲染完全一致，不会二次换行
-        chunks = paginate_text(text, layout, want_lines)
+        # 切页：每页 want_lines 行；分页与渲染共用同一套逐字定位（含字体选择与墨迹宽度）
+        chunks = paginate_text(text, layout, want_lines, fonts=self.fonts,
+                               mode=self._mix_mode(), seed=seed)
         pages = []
         raw_pts = 0
         for chunk in chunks:
@@ -752,7 +756,8 @@ class App(tk.Tk):
                 continue
             raw_pts += sum(len(s.points) for s in strokes)
             lines = strokes_to_gcode(strokes, self.cfg, step=step,
-                                     go_home=self.home_var.get(), simplify=simp)
+                                     go_home=self.home_var.get(), simplify=simp,
+                                     smooth=smooth)
             pages.append({"text": chunk, "strokes": strokes, "gcode": lines})
 
         if not pages:

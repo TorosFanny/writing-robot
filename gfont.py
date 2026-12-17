@@ -226,6 +226,7 @@ class Layout:
 
     直接构造时可以手工给字高/行距；用 `Layout.fit_page()` 则按页面尺寸和行数自动算。
     设置了 `page_width` 后，排版会自动换行（不超出页面右边距）。
+    字与字按**每个字形的真实墨迹宽度**推进（字间距=0 时墨迹边缘相接）。
     """
 
     def __init__(self, size: float = 10.0, origin_x: float = 50.0,
@@ -235,9 +236,9 @@ class Layout:
         self.size = size                      # 单字高度(mm)
         self.origin_x = origin_x              # 起始 X(mm)
         self.origin_y = origin_y              # 起始 Y(mm)
-        self.tracking = tracking              # 字间距(mm)
+        self.tracking = tracking              # 字间距(mm)：叠加在墨迹宽度之外的间隙
         self.line_height = line_height        # 行间距(mm)
-        self.char_width_ratio = char_width_ratio  # 字宽 = size * 该比例
+        self.char_width_ratio = char_width_ratio  # 缺字/空格时按字高估算宽度的比例
         self.page_width = page_width          # 可用行宽(mm)；None = 不自动换行
 
     @classmethod
@@ -268,7 +269,7 @@ class Layout:
 
     @property
     def chars_per_line(self) -> int:
-        """每行大约能放几个字（按字宽 = size * char_width_ratio 估算）"""
+        """每行大约能放几个字（按字宽 = size * char_width_ratio 估算，仅作提示）"""
         if not self.page_width:
             return 0
         step = self.size * self.char_width_ratio + self.tracking
@@ -276,58 +277,167 @@ class Layout:
 
 
 def _advance(layout: Layout) -> float:
+    """固定字格推进（无字体信息时的保守估算，兼容旧调用）。"""
     return layout.size * layout.char_width_ratio + layout.tracking
+
+
+def _glyph_bbox(g) -> Tuple[float, float, float, float]:
+    """单个字形自身墨迹的包围盒 (xmin, xmax, ymin, ymax)。"""
+    xmin = ymin = float("inf")
+    xmax = ymax = float("-inf")
+    for poly in g.strokes:
+        for (x, y) in poly:
+            if x < xmin:
+                xmin = x
+            if x > xmax:
+                xmax = x
+            if y < ymin:
+                ymin = y
+            if y > ymax:
+                ymax = y
+    if xmin == float("inf"):
+        return (0.0, 0.0, 0.0, 0.0)
+    return (xmin, xmax, ymin, ymax)
+
+
+def _char_width(ch: str, font: Optional[GFont], layout: Layout) -> float:
+    """一个字渲染后实际占的水平宽度(mm) = 墨迹宽*scale + 字间距。
+
+    空格用半字宽；无字体或缺字时回退到固定字格。
+    这是「按字迹宽度紧贴」的核心：宽度取该字形自身的墨迹，而不是整份字体的字框。
+    """
+    if ch in (" ", "\t"):
+        return layout.size * 0.5 * layout.char_width_ratio + layout.tracking
+    if font is not None:
+        g = font.glyph(ch)
+        if g is not None:
+            gb = _glyph_bbox(g)
+            scale = layout.size / font.height
+            return max(0.0, (gb[1] - gb[0]) * scale) + layout.tracking
+    return _advance(layout)
 
 
 def _glyph_strokes(font: GFont, ch: str, cur_x: float, cur_y: float,
                    size: float) -> List[Stroke]:
-    """把单个字形按给定字高放到 (cur_x, cur_y) 为左上角的位置"""
+    """把单个字形按给定字高放到 (cur_x, cur_y) 处。
+
+    X 用该字形自身墨迹左边缘对齐 cur_x —— 字迹紧贴、消除左侧空隙；
+    Y 仍按整份字体包围盒定位 —— 保证所有字落在同一条基线上。
+    坐标方向：字体内部 y 向下为正，机器坐标系 y 同样向下为正，**不翻转**。
+    """
     g = font.glyph(ch)
     if g is None:
         return []
-    xmin, xmax, ymin, ymax = font.bbox
+    ymin_font = font.bbox[2]
     scale = size / font.height
-    out = []
+    gxmin = _glyph_bbox(g)[0]
+    out: List[Stroke] = []
     for poly in g.strokes:
         pts = []
         for (fx, fy) in poly:
-            # 字体内坐标 -> mm。**X、Y 都不翻转**：
-            #   字体内部坐标 y 向下为正（用「上」「下」「F」三个强不对称字形验证过，
-            #   不翻转时才是正确的字形），机器坐标系 y 同样向下为正
-            #   （抓包实测：第一行 Y≈130、第二行 ≈142、第三行 ≈151，书写顺序自上而下）。
-            #   两边方向一致，早期版本多做了一次 y 翻转，导致预览上下颠倒。
-            x = cur_x + (fx - xmin) * scale
-            y = cur_y + (fy - ymin) * scale
+            x = cur_x + (fx - gxmin) * scale
+            y = cur_y + (fy - ymin_font) * scale
             pts.append((x, y))
         out.append(Stroke(pts))
     return out
 
 
-def text_to_strokes(text: str, font: GFont, layout: Layout) -> List[Stroke]:
-    """把文本渲染为笔画（mm 坐标），供 gcode.strokes_to_gcode 使用。
+class _FontChooser:
+    """逐字选字体（多字体混排），渲染与分页共用，保证序列一致。"""
 
-    字体内部坐标以字框归一化：y 向下为正（抓包坐标系 Y 增大向下）。
+    def __init__(self, fonts: Optional[List[GFont]], mode: str = "rotate",
+                 seed: Optional[int] = None):
+        self.fonts = [f for f in (fonts or []) if f is not None]
+        self.mode = mode
+        self.seed = seed
+        self.reset()
+
+    def reset(self):
+        self.idx = 0
+        self.rnd = random.Random(self.seed)
+
+    def pick(self, ch: str) -> Optional[GFont]:
+        if not self.fonts:
+            return None
+        if len(self.fonts) == 1 or self.mode == "first":
+            font = self.fonts[0]
+        elif self.mode == "random":
+            font = self.fonts[self.rnd.randrange(len(self.fonts))]
+            self.idx += 1
+        else:  # rotate：逐字轮换，相邻字必然不同
+            font = self.fonts[self.idx % len(self.fonts)]
+            self.idx += 1
+        if font is not None and not font.has(ch):
+            for alt in self.fonts:
+                if alt.has(ch):
+                    return alt
+        return font
+
+
+class _Cursor:
+    """逐字排版游标：选字体、算宽度、自动换行。
+
+    渲染 (text_to_strokes*) 与分页 (paginate_text) 都通过它，
+    因此「分页后的每一页单独渲染」不会再二次换行或超出行数。
+    """
+
+    def __init__(self, layout: Layout, fonts: Optional[List[GFont]] = None,
+                 mode: str = "rotate", seed: Optional[int] = None):
+        self.layout = layout
+        self.chooser = _FontChooser(fonts, mode=mode, seed=seed)
+        self.reset()
+
+    def reset(self):
+        lay = self.layout
+        self.x = lay.origin_x
+        self.y = lay.origin_y
+        self.line = 0
+
+    def _wrap_if_needed(self, w: float):
+        lay = self.layout
+        if lay.page_width and self.x > lay.origin_x and \
+                self.x + w > lay.origin_x + lay.page_width:
+            self.x = lay.origin_x
+            self.y += lay.line_height
+            self.line += 1
+
+    def newline(self):
+        self.x = self.layout.origin_x
+        self.y += self.layout.line_height
+        self.line += 1
+
+    def space(self):
+        w = _char_width(" ", None, self.layout)
+        self._wrap_if_needed(w)
+        self.x += w
+
+    def step(self, ch: str) -> Tuple[Optional[GFont], float, float, float]:
+        """为下一个非空字定位，返回 (字体, x, y, 宽度)。"""
+        font = self.chooser.pick(ch)
+        w = _char_width(ch, font, self.layout)
+        self._wrap_if_needed(w)
+        x, y = self.x, self.y
+        self.x += w
+        return (font, x, y, w)
+
+
+def text_to_strokes(text: str, font: GFont, layout: Layout) -> List[Stroke]:
+    """把文本渲染为笔画(mm)：按每个字形真实墨迹宽度紧贴排版。
+
+    字间距=0 时相邻字的墨迹边缘相接；滑块值作为额外间隙叠加。
     layout.page_width 有值时自动换行。
     """
     strokes: List[Stroke] = []
-    cur_x = layout.origin_x
-    cur_y = layout.origin_y
-    right = (layout.origin_x + layout.page_width) if layout.page_width else None
-
+    cursor = _Cursor(layout, [font], mode="first")
     for ch in text:
         if ch == "\n":
-            cur_x = layout.origin_x
-            cur_y += layout.line_height
+            cursor.newline()
             continue
-        if right is not None and cur_x > layout.origin_x and \
-                cur_x + layout.size * layout.char_width_ratio > right:
-            cur_x = layout.origin_x
-            cur_y += layout.line_height
         if ch in (" ", "\t"):
-            cur_x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
+            cursor.space()
             continue
-        strokes.extend(_glyph_strokes(font, ch, cur_x, cur_y, layout.size))
-        cur_x += _advance(layout)
+        _font, x, y, _w = cursor.step(ch)
+        strokes.extend(_glyph_strokes(font, ch, x, y, layout.size))
     return strokes
 
 
@@ -340,66 +450,46 @@ def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
       "first"  —— 只用第一套字体
       "rotate" —— 逐字轮换（相邻字必然不同，观感最像换手）
       "random" —— 随机挑（seed 可复现）
-    某套字体缺字时自动回退到有该字的字体。
+    某套字体缺字时自动回退到有该字的字体。排版按真实墨迹宽度紧贴。
     """
     fonts = [f for f in fonts if f is not None]
     if not fonts:
         return []
-    if len(fonts) == 1 or mode == "first":
-        return text_to_strokes(text, fonts[0], layout)
-
-    rnd = random.Random(seed)
     strokes: List[Stroke] = []
-    cur_x = layout.origin_x
-    cur_y = layout.origin_y
-    right = (layout.origin_x + layout.page_width) if layout.page_width else None
-    idx = 0
-
+    cursor = _Cursor(layout, fonts, mode=mode, seed=seed)
     for ch in text:
         if ch == "\n":
-            cur_x = layout.origin_x
-            cur_y += layout.line_height
+            cursor.newline()
             continue
-        if right is not None and cur_x > layout.origin_x and \
-                cur_x + layout.size * layout.char_width_ratio > right:
-            cur_x = layout.origin_x
-            cur_y += layout.line_height
         if ch in (" ", "\t"):
-            cur_x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
+            cursor.space()
             continue
-
-        if mode == "random":
-            font = fonts[rnd.randrange(len(fonts))]
-        else:
-            font = fonts[idx % len(fonts)]
-            idx += 1
-        if not font.has(ch):
-            for alt in fonts:
-                if alt.has(ch):
-                    font = alt
-                    break
-
-        strokes.extend(_glyph_strokes(font, ch, cur_x, cur_y, layout.size))
-        cur_x += _advance(layout)
+        font, x, y, _w = cursor.step(ch)
+        if font is None:
+            continue
+        strokes.extend(_glyph_strokes(font, ch, x, y, layout.size))
     return strokes
 
 
-def paginate_text(text: str, layout: Layout, lines_per_page: int) -> List[str]:
+def paginate_text(text: str, layout: Layout, lines_per_page: int,
+                  fonts: Optional[List[GFont]] = None,
+                  mode: str = "rotate",
+                  seed: Optional[int] = None) -> List[str]:
     """把长文本切成多页，返回每页的文本。
 
-    换行规则与 `text_to_strokes` **完全一致**（显式 \\n 换行 + 超出可用行宽自动换行），
-    因此把每一页单独拿去渲染时不会发生二次换行，每页正好占 lines_per_page 行。
+    用与渲染完全一致的逐字定位（真实墨迹宽度 / 换行 / 字体选择），
+    因此每页单独渲染时行数不会超出 lines_per_page，也不会二次换行。
+    fonts 为 None 时按固定字格估算（兼容不提供字体的旧调用）。
 
     lines_per_page: 每页行数（>=1）
     """
     lines_per_page = max(1, int(lines_per_page))
-    right = (layout.origin_x + layout.page_width) if layout.page_width else None
-    cell = layout.size * layout.char_width_ratio
-
     pages: List[str] = []
     cur: List[str] = []
     line_idx = 0
+    chooser = _FontChooser(fonts, mode=mode, seed=seed)
     x = layout.origin_x
+    right = layout.origin_x + layout.page_width if layout.page_width else None
 
     def new_page():
         nonlocal cur, line_idx, x
@@ -407,6 +497,7 @@ def paginate_text(text: str, layout: Layout, lines_per_page: int) -> List[str]:
         cur = []
         line_idx = 0
         x = layout.origin_x
+        chooser.reset()
 
     for ch in text:
         if ch == "\n":
@@ -416,17 +507,19 @@ def paginate_text(text: str, layout: Layout, lines_per_page: int) -> List[str]:
             if line_idx >= lines_per_page:
                 new_page()
             continue
-        # 与 text_to_strokes 相同的自动换行判定
-        if right is not None and x > layout.origin_x and x + cell > right:
+        if ch in (" ", "\t"):
+            w = _char_width(" ", None, layout)
+        else:
+            font = chooser.pick(ch)
+            w = _char_width(ch, font, layout)
+        # 与 _Cursor._wrap_if_needed 相同的换行判定
+        if right is not None and x > layout.origin_x and x + w > right:
             line_idx += 1
             x = layout.origin_x
             if line_idx >= lines_per_page:
                 new_page()
         cur.append(ch)
-        if ch in (" ", "\t"):
-            x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
-        else:
-            x += _advance(layout)
+        x += w
 
     if cur:
         pages.append("".join(cur))
