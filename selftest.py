@@ -13,7 +13,8 @@ import gcode
 import paths
 import serial_ctl
 from gcode import MotionConfig, Stroke, strokes_to_gcode
-from gfont import (Layout, missing_chars, text_to_strokes, text_to_strokes_multi)
+from gfont import (Layout, missing_chars, paginate_text, text_to_strokes,
+                    text_to_strokes_multi)
 
 FAILED = []
 
@@ -267,10 +268,37 @@ def test_self_port():
     check("不误报占用", "占用" not in msg, msg)
 
 
+def test_paginate():
+    """分页：每页固定行数，且分页后再渲染不会二次换行。"""
+    print("[分页]")
+    # 页面宽 25mm、字高 10mm、字间距 1mm -> 每行 2 个字
+    lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, tracking=1.0,
+                 line_height=14.0, page_width=25.0)
+    pages = paginate_text("一一一一一一", lay, lines_per_page=2)
+    check("每页 2 行 x 2 字 = 4 字 -> 2 页", len(pages) == 2, str(pages))
+    check("页内字符数正确", len(pages[0].replace("\n", "")) == 4, pages[0])
+
+    # 关键：分页后的每一页单独渲染，行数不得超出 lines_per_page
+    for i, chunk in enumerate(pages):
+        st = text_to_strokes(chunk, _FakeFont(), lay)
+        rows = set(int((s.points[0][1] - lay.origin_y) / lay.line_height + 1e-6)
+                   for s in st if s.points)
+        check("第 %d 页不超 2 行" % (i + 1), len(rows) <= 2, str(rows))
+
+    # 显式换行也参与分行
+    p2 = paginate_text("一\n一\n一\n一", lay, lines_per_page=2)
+    check("显式换行分页", len(p2) == 2, str(p2))
+
+    # 全部内容不丢：分页后字符总数 = 原文
+    joined = "".join(pages).replace("\n", "")
+    check("分页不丢字", joined == "一一一一一一", joined)
+
+
 def main():
     test_gcode()
     test_layout()
     test_orientation()
+    test_paginate()
     test_fit_page()
     test_multi_font()
     test_error_classify()

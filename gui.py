@@ -16,7 +16,8 @@ from tkinter import ttk, filedialog, messagebox
 import gcode
 import paths
 from gcode import MotionConfig, strokes_to_gcode
-from gfont import GFont, Layout, missing_chars, text_to_strokes_multi
+from gfont import (GFont, Layout, missing_chars, paginate_text,
+                    text_to_strokes_multi)
 from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
 APP_TITLE = "写字机器人控制台"
@@ -35,8 +36,12 @@ class App(tk.Tk):
         self.cfg = MotionConfig()
         self.fonts = []                 # 已加载的字体（可多套，用于混排）
         self.font_dir = tk.StringVar(value=paths.default_font_dir())
-        self.strokes = []
-        self.gcode_lines = []
+        self.strokes = []               # 当前页的笔画（预览/导出用）
+        self.gcode_lines = []           # 当前页的 G-code
+        self.pages = []                 # 分页结果：[{text, strokes, gcode}]
+        self.page_idx = 0               # 当前预览的是第几页
+        self._write_state = "idle"      # idle / writing / waiting / done
+        self._write_page = 0            # 正在写/等待翻页的是第几页
         self.layout = None              # 最近一次生成用的排版参数
         self.page_rect = None           # 页面外框 (x0, y0, x1, y1)，机器坐标
         self._ev = queue.Queue()
@@ -211,14 +216,36 @@ class App(tk.Tk):
                              pady=(6, 0))
 
         self.home_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(left, text="写完回原点", variable=self.home_var).pack(anchor="w",
-                                                                            pady=4)
+        ttk.Checkbutton(left, text="每页写完回原点", variable=self.home_var).pack(anchor="w",
+                                                                              pady=4)
 
         btns = ttk.Frame(left)
         btns.pack(fill="x", pady=8)
         ttk.Button(btns, text="生成预览", command=self._generate).pack(side="left")
-        ttk.Button(btns, text="开始书写", command=self._start_write).pack(side="left", padx=6)
+        self.btn_start = ttk.Button(btns, text="开始书写", command=self._start_write)
+        self.btn_start.pack(side="left", padx=6)
         ttk.Button(btns, text="导出 G-code", command=self._export).pack(side="left")
+
+        # 翻页导航 + 继续书写（每页写完后等用户手动换纸）
+        nav = ttk.Frame(left)
+        nav.pack(fill="x", pady=(0, 4))
+        self.btn_prev = ttk.Button(nav, text="◀ 上一页", command=lambda: self._goto_page(-1),
+                                   width=9)
+        self.btn_prev.pack(side="left")
+        self.lbl_page = ttk.Label(nav, text="第 0 / 0 页", width=12, anchor="center")
+        self.lbl_page.pack(side="left", padx=4)
+        self.btn_next = ttk.Button(nav, text="下一页 ▶", command=lambda: self._goto_page(1),
+                                   width=9)
+        self.btn_next.pack(side="left")
+
+        self.btn_cont = ttk.Button(left, text="继续书写下一页", command=self._continue_write,
+                                   state="disabled")
+        self.btn_cont.pack(fill="x", pady=(2, 4))
+
+        # 换纸提示条：写完一页后醒目提示
+        self.lbl_hint = ttk.Label(left, text="", foreground="#b8860b", justify="left",
+                                  wraplength=300)
+        self.lbl_hint.pack(fill="x", pady=(0, 4))
 
         right = ttk.Frame(f)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
@@ -232,6 +259,7 @@ class App(tk.Tk):
         self.lbl_preview.pack(anchor="w", pady=4)
 
         self._update_layout_info()
+        self._update_nav()
 
     # ---------- 字体 ----------
     def _build_tab_font(self, nb):
@@ -388,6 +416,11 @@ class App(tk.Tk):
     def _estop(self):
         self.ctl.emergency_stop()
         self.log(">>> 用户触发急停")
+        if self._write_state in ("writing", "waiting"):
+            self._write_state = "idle"
+            self.lbl_hint.config(text="已急停。确认无误后重新点“开始书写”。",
+                                 foreground="#c00")
+            self._update_nav()
 
     def _jog(self, dx, dy):
         if not self._require_conn() or not self._apply_cfg():
@@ -565,6 +598,10 @@ class App(tk.Tk):
 
     # ---------- 写字 ----------
     def _generate(self, silent=False):
+        """把输入框里的整段文字按页面切分，逐页生成笔画与 G-code。
+
+        生成后停在第 1 页预览；用「上一页/下一页」翻看各页。
+        """
         if not self.fonts:
             if not silent:
                 messagebox.showwarning("字体", "请先在“字体”页加载至少一套 gfont")
@@ -602,31 +639,82 @@ class App(tk.Tk):
                 s = 0
             seed = s if s > 0 else random.randint(1, 999999)
 
+        # 切页：每页 want_lines 行；分页规则与渲染完全一致，不会二次换行
+        chunks = paginate_text(text, layout, want_lines)
+        pages = []
+        for chunk in chunks:
+            strokes = text_to_strokes_multi(chunk, self.fonts, layout,
+                                            mode=self._mix_mode(), seed=seed)
+            if not strokes:
+                continue
+            lines = strokes_to_gcode(strokes, self.cfg, step=step,
+                                     go_home=self.home_var.get())
+            pages.append({"text": chunk, "strokes": strokes, "gcode": lines})
+
+        if not pages:
+            messagebox.showwarning("无内容", "没有可书写的笔画（文字全是空格或字体缺字）")
+            return False
+
         self.layout = layout
         self.page_rect = (layout.origin_x - margin, layout.origin_y - margin,
                           layout.origin_x - margin + pw, layout.origin_y - margin + ph)
-        self.strokes = text_to_strokes_multi(text, self.fonts, layout,
-                                             mode=self._mix_mode(), seed=seed)
-        self.gcode_lines = strokes_to_gcode(self.strokes, self.cfg, step=step,
-                                            go_home=self.home_var.get())
-        self._draw_preview()
-        self.after(60, self._draw_preview)   # 首次布局完成后再画一次
-        npts = sum(len(s.points) for s in self.strokes)
-        used = self._count_lines(layout)
-        warn = ""
-        if used > want_lines:
-            warn = " | 文字超出 %d 行（实际 %d 行）" % (want_lines, used)
+        self.pages = pages
+        self._write_state = "idle"
+        self._write_page = 0
+        self._show_page(0)
+
+        total_strokes = sum(len(p["strokes"]) for p in pages)
+        total_lines = sum(len(p["gcode"]) for p in pages)
         self.lbl_preview.config(
-            text="笔画 %d 条 | 点 %d 个 | G-code %d 行 | 字体 %d 套%s%s" % (
-                len(self.strokes), npts, len(self.gcode_lines), len(self.fonts),
-                (" | 缺字: " + "".join(missing)) if missing else "", warn))
-        self.log("已生成: %d 笔 / %d 行 G-code（字高 %.2f mm，行距 %.2f mm%s）" % (
-            len(self.strokes), len(self.gcode_lines), layout.size, layout.line_height,
+            text="共 %d 页 | 笔画 %d 条 | G-code %d 行 | 字体 %d 套%s" % (
+                len(pages), total_strokes, total_lines, len(self.fonts),
+                (" | 缺字: " + "".join(missing)) if missing else ""))
+        self.lbl_hint.config(text="")
+        self.log("已生成 %d 页：共 %d 笔 / %d 行 G-code（字高 %.2f mm，行距 %.2f mm%s）" % (
+            len(pages), total_strokes, total_lines, layout.size, layout.line_height,
             "，随机种子 %d" % seed if seed else ""))
         return True
 
+    def _show_page(self, idx):
+        """把第 idx 页装载到预览区（不发送任何指令）"""
+        if not self.pages:
+            self.strokes = []
+            self.gcode_lines = []
+            self._update_nav()
+            self._draw_preview()
+            return
+        idx = max(0, min(idx, len(self.pages) - 1))
+        self.page_idx = idx
+        p = self.pages[idx]
+        self.strokes = p["strokes"]
+        self.gcode_lines = p["gcode"]
+        self._update_nav()
+        self._draw_preview()
+        self.after(60, self._draw_preview)   # 首次布局完成后再画一次
+
+    def _goto_page(self, delta):
+        if not self.pages:
+            return
+        self._show_page(self.page_idx + delta)
+
+    def _update_nav(self):
+        """刷新翻页导航与按钮可用状态"""
+        n = len(self.pages)
+        if n:
+            self.lbl_page.config(text="第 %d / %d 页" % (self.page_idx + 1, n))
+        else:
+            self.lbl_page.config(text="第 0 / 0 页")
+        idle = self._write_state in ("idle", "done")
+        self.btn_prev.config(state="normal" if (n and idle and self.page_idx > 0)
+                             else "disabled")
+        self.btn_next.config(state="normal" if (n and idle and self.page_idx < n - 1)
+                             else "disabled")
+        self.btn_start.config(state="normal" if (n and idle) else "disabled")
+        self.btn_cont.config(state="normal" if self._write_state == "waiting"
+                             else "disabled")
+
     def _count_lines(self, layout):
-        """实际用了几行（按笔画起点所在行号统计，同一行内笔画高度不同）"""
+        """当前页实际用了几行（按笔画起点所在行号统计）"""
         ys = [s.points[0][1] for s in self.strokes if s.points]
         if not ys:
             return 0
@@ -690,35 +778,84 @@ class App(tk.Tk):
                       text="X %.1f~%.1f  Y %.1f~%.1f mm" % (xmin, xmax, ymin, ymax))
 
     def _start_write(self):
+        """开始书写第 1 页。不弹确认框，直接开写。"""
         if not self._require_conn():
             return
         if not self._apply_cfg():
             return
-        if not self._generate(silent=False):
-            return
-        if not self.gcode_lines:
+        if not self.pages:
+            if not self._generate(silent=False):
+                return
+        if not self.pages:
             messagebox.showwarning("无内容", "没有可发送的指令")
             return
-        if not messagebox.askyesno("确认书写",
-                                   "即将发送 %d 条指令。\n"
-                                   "请确认笔已抬起到安全高度、纸面就位。\n\n继续吗？"
-                                   % len(self.gcode_lines)):
+        self._write_page = 0
+        self._send_page(0)
+
+    def _continue_write(self):
+        """用户手动换好纸后点这个，才写下一页。"""
+        if self._write_state != "waiting":
             return
+        if not self._require_conn():
+            return
+        if not self._apply_cfg():
+            return
+        nxt = self._write_page + 1
+        if nxt >= len(self.pages):
+            self._write_state = "done"
+            self._update_nav()
+            return
+        self._send_page(nxt)
+
+    def _send_page(self, idx):
+        """发送第 idx 页。发送期间锁定翻页按钮。"""
+        self._write_page = idx
+        self._write_state = "writing"
+        self._show_page(idx)          # 预览跟着跳到正在写的那页
+        self.lbl_hint.config(text="正在书写第 %d / %d 页…" % (idx + 1, len(self.pages)),
+                             foreground="#080")
         self.progress["value"] = 0
-        self.ctl.run(self.gcode_lines, "书写")
+        self.ctl.run(self.pages[idx]["gcode"], "第 %d 页" % (idx + 1))
+        self._update_nav()
+        self.log("开始书写第 %d / %d 页（%d 条指令）" % (
+            idx + 1, len(self.pages), len(self.pages[idx]["gcode"])))
+
+    def _on_page_finished(self):
+        """一页写完：若还有下一页，等用户手动换纸后点“继续书写”。"""
+        done = self._write_page
+        if done + 1 < len(self.pages):
+            self._write_state = "waiting"
+            self.lbl_hint.config(
+                text="第 %d 页已写完。\n请手动换纸/翻页，纸面就位后点“继续书写下一页”。"
+                     % (done + 1),
+                foreground="#b8860b")
+            self.log("第 %d 页完成，等待换纸后点击“继续书写下一页”" % (done + 1))
+        else:
+            self._write_state = "done"
+            self.lbl_hint.config(text="全部 %d 页书写完成。" % len(self.pages),
+                                 foreground="#080")
+            self.log("全部 %d 页书写完成" % len(self.pages))
+        self._update_nav()
 
     def _export(self):
-        if not self._generate(silent=True):
-            messagebox.showwarning("导出", "请先加载字体并输入文字")
-            return
+        """导出全部页的 G-code 到一个文件（页与页之间用 ; 注释分隔）。"""
+        if not self.pages:
+            if not self._generate(silent=True):
+                messagebox.showwarning("导出", "请先加载字体并输入文字")
+                return
         path = filedialog.asksaveasfilename(defaultextension=".nc",
                                             filetypes=[("G-code", "*.nc *.gcode *.txt")])
         if not path:
             return
+        out = []
+        for i, p in enumerate(self.pages):
+            out.append("; ===== 第 %d / %d 页 =====" % (i + 1, len(self.pages)))
+            out.extend(p["gcode"])
         with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(self.gcode_lines) + "\n")
-        self.log("已导出 %d 行到 %s" % (len(self.gcode_lines), path))
-        messagebox.showinfo("导出成功", "已导出 %d 行 G-code" % len(self.gcode_lines))
+            f.write("\n".join(out) + "\n")
+        self.log("已导出 %d 页 / %d 行到 %s" % (
+            len(self.pages), sum(len(p["gcode"]) for p in self.pages), path))
+        messagebox.showinfo("导出成功", "已导出 %d 页 G-code" % len(self.pages))
 
     # ---------- 事件 ----------
     def _on_ctl_event(self, kind, payload):
@@ -733,17 +870,29 @@ class App(tk.Tk):
                 elif kind == "error":
                     self.log("[错误] " + str(payload))
                     self.lbl_status.config(text="● 出错", foreground="#c00")
+                    if self._write_state == "writing":
+                        # 书写中断：整批停掉，避免自动接着写下一页
+                        self._write_state = "idle"
+                        self.lbl_hint.config(text="书写中断：%s\n请排查后重新点“开始书写”。"
+                                                       % payload, foreground="#c00")
+                        self._update_nav()
                 elif kind == "connected":
                     self.btn_conn.config(text="断开")
                     self.lbl_status.config(text="● 已连接 %s" % payload, foreground="#080")
                 elif kind == "disconnected":
                     self.btn_conn.config(text="连接")
                     self.lbl_status.config(text="● 未连接", foreground="#b8860b")
+                    if self._write_state in ("writing", "waiting"):
+                        self._write_state = "idle"
+                        self.lbl_hint.config(text="串口已断开，书写中止。", foreground="#c00")
+                        self._update_nav()
                 elif kind == "progress":
                     done, total, _label = payload
                     self.progress["value"] = done * 100.0 / max(1, total)
                 elif kind == "finished":
                     self.progress["value"] = 100
+                    if self._write_state == "writing":
+                        self._on_page_finished()
         except queue.Empty:
             pass
         self.after(80, self._pump_events)

@@ -384,6 +384,55 @@ def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
     return strokes
 
 
+def paginate_text(text: str, layout: Layout, lines_per_page: int) -> List[str]:
+    """把长文本切成多页，返回每页的文本。
+
+    换行规则与 `text_to_strokes` **完全一致**（显式 \\n 换行 + 超出可用行宽自动换行），
+    因此把每一页单独拿去渲染时不会发生二次换行，每页正好占 lines_per_page 行。
+
+    lines_per_page: 每页行数（>=1）
+    """
+    lines_per_page = max(1, int(lines_per_page))
+    right = (layout.origin_x + layout.page_width) if layout.page_width else None
+    cell = layout.size * layout.char_width_ratio
+
+    pages: List[str] = []
+    cur: List[str] = []
+    line_idx = 0
+    x = layout.origin_x
+
+    def new_page():
+        nonlocal cur, line_idx, x
+        pages.append("".join(cur))
+        cur = []
+        line_idx = 0
+        x = layout.origin_x
+
+    for ch in text:
+        if ch == "\n":
+            cur.append(ch)
+            line_idx += 1
+            x = layout.origin_x
+            if line_idx >= lines_per_page:
+                new_page()
+            continue
+        # 与 text_to_strokes 相同的自动换行判定
+        if right is not None and x > layout.origin_x and x + cell > right:
+            line_idx += 1
+            x = layout.origin_x
+            if line_idx >= lines_per_page:
+                new_page()
+        cur.append(ch)
+        if ch in (" ", "\t"):
+            x += layout.size * 0.5 * layout.char_width_ratio + layout.tracking
+        else:
+            x += _advance(layout)
+
+    if cur:
+        pages.append("".join(cur))
+    return pages
+
+
 def missing_chars(text: str, fonts: List[GFont]) -> List[str]:
     """多套字体合起来仍然缺的字符"""
     fonts = [f for f in fonts if f is not None]
