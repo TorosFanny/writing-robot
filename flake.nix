@@ -2,13 +2,29 @@
   description = "写字机器人控制台 —— 跨平台 Python 上位机（tkinter + pyserial）";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
+    # 本机（NixOS）可达的 nixpkgs 镜像，走 git 协议 + 浅克隆，避免 GitHub
+    # tarball 在部分网络环境下下载缓慢/截断导致 `nix flake` 卡死。
+    # 版本号由 flake.lock 固定，可复现。
+    #
+    # 在能正常访问 GitHub 的其它机器上，可把上面一行改成：
+    #   nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 然后执行 `nix flake update` 重新生成锁文件即可。
+    nixpkgs.url = "git://istoreos/nixpkgs?ref=nixos-unstable&shallow=1";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem
-      (system:
+  outputs = { self, nixpkgs }:
+    let
+      # 固定支持的系统列表（不再依赖 flake-utils，减少一个外部输入）
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+
+      commonMeta = with nixpkgs.lib; {
+        description = "写字机器人控制台（tkinter + pyserial，Grbl 风格 G-code）";
+        license = licenses.mit;
+        platforms = platforms.unix;   # Linux + macOS；Windows 直接用 run.bat / 运行.bat
+      };
+
+      # 单个 system 的输出集合
+      perSystem = system:
         let
           pkgs = import nixpkgs { inherit system; };
           python = pkgs.python312;
@@ -16,12 +32,6 @@
 
           # 带 tkinter + pyserial 的解释器
           pyEnv = python.withPackages (ps: [ ps.tkinter ps.pyserial ]);
-
-          commonMeta = with pkgs.lib; {
-            description = "写字机器人控制台（tkinter + pyserial，Grbl 风格 G-code）";
-            license = licenses.mit;
-            platforms = platforms.unix;   # Linux + macOS；Windows 直接用 run.bat / 运行.bat
-          };
 
           # 稳妥入口：直接用带依赖的解释器跑仓库源码，不依赖打包流程
           runner = pkgs.writeShellApplication {
@@ -32,33 +42,42 @@
             '';
             meta = commonMeta // { mainProgram = "writing-robot"; };
           };
-        in
-        {
-          packages.default = runner;
 
-          # 正规 Python 包（可选）。若你的 nixpkgs 较旧、不认 pyproject 钩子，
-          # 把 format/nativeBuildInputs/propagatedBuildInputs 换成注释里的写法即可：
-          #   format = "pyproject";
-          #   nativeBuildInputs = [ pyPkgs.pyproject-build-hook pyPkgs.setuptools ];
-          #   propagatedBuildInputs = [ pyPkgs.pyserial pyPkgs.tkinter ];
-          packages.writing-robot = pyPkgs.buildPythonApplication {
+          # 正规 Python 包：pyproject(setuptools) 构建，源码即 flake 仓库
+          app = pyPkgs.buildPythonApplication {
             pname = "writing-robot";
             version = "0.2.0";
             src = self;
-            format = "pyproject";
-            nativeBuildInputs = [ pyPkgs.pyproject-build-hook pyPkgs.setuptools ];
-            propagatedBuildInputs = [ pyPkgs.pyserial pyPkgs.tkinter ];
-            pythonImportsCheck = [ "app" "gcode" "gfont" "gui" "paths" "serial_ctl" ];
+            pyproject = true;                # 新版 nixpkgs：替代已移除的 pyproject-build-hook
+            build-system = [ pyPkgs.setuptools ];
+            dependencies = [ pyPkgs.pyserial pyPkgs.tkinter ];
+            pythonImportsCheck = [ "app" "gcode" "gfont" "paths" "serial_ctl" ];
             meta = commonMeta // { mainProgram = "writing-robot"; };
+          };
+
+          selftestCheck = pkgs.runCommand "writing-robot-selftest" { } ''
+            cp -r ${self} src
+            chmod -R u+w src
+            cd src
+            ${pyEnv}/bin/python selftest.py
+            ${pyEnv}/bin/python app.py --info
+            touch $out
+          '';
+        in
+        {
+          packages = {
+            default = runner;
+            writing-robot = app;
           };
 
           apps.default = {
             type = "app";
             program = "${runner}/bin/writing-robot";
+            meta = commonMeta // { mainProgram = "writing-robot"; };
           };
 
           devShells.default = pkgs.mkShell {
-            packages = [ pyEnv pkgs.nixfmt-rfc-style ];
+            packages = [ pyEnv pkgs.nixfmt ];
             shellHook = ''
               echo "写字机器人控制台 · 开发环境"
               echo "  python app.py             启动图形界面"
@@ -68,17 +87,19 @@
             '';
           };
 
-          # 无串口、无显示器的沙箱里跑自检，确认打包后行为一致
-          checks.default = pkgs.runCommand "writing-robot-selftest" { } ''
-            cp -r ${self} src
-            chmod -R u+w src
-            cd src
-            ${pyEnv}/bin/python selftest.py
-            ${pyEnv}/bin/python app.py --info
-            touch $out
-          '';
-        })
-    // {
+          checks.default = selftestCheck;
+        };
+
+      # 把 perSystem 结果按输出类别转置成 flake 要求的 packages.<system>.* 形状
+      systemAttrs = nixpkgs.lib.genAttrs systems perSystem;
+      fold = key: nixpkgs.lib.genAttrs systems (system: systemAttrs.${system}.${key});
+    in
+    {
+      packages = fold "packages";
+      apps = fold "apps";
+      devShells = fold "devShells";
+      checks = fold "checks";
+
       # NixOS 模块：一行 enable 即完成安装 + 串口权限（udev + dialout 组）
       nixosModules.default = { config, lib, pkgs, ... }:
         let

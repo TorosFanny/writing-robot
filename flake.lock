@@ -1,0 +1,28 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797415402,
+        "narHash": "sha256-XEo2eVeBzHhJeXlN52vKB6tQD3uBmv8mwHQNVd9YcHs=",
+        "ref": "nixos-unstable",
+        "rev": "74296a35bd563723e905b304e76e204e6859b412",
+        "shallow": true,
+        "type": "git",
+        "url": "git://istoreos/nixpkgs"
+      },
+      "original": {
+        "ref": "nixos-unstable",
+        "shallow": true,
+        "type": "git",
+        "url": "git://istoreos/nixpkgs"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

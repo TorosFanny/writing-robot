@@ -338,9 +338,19 @@ def test_self_port():
     print("[本程序占用判定]")
     # 自己连着的端口探测时必须报 self，而不是“被别的程序占用”。
     # 只测这条短路分支（不会真的去开串口）。
-    st, msg = serial_ctl.probe_port_status("COM3", 115200, self_port="com3")
-    check("同端口 -> self", st == "self", "%s %s" % (st, msg))
-    check("不误报占用", "占用" not in msg, msg)
+    # 端口名大小写归一化是平台相关的：Windows 的 COM 口不区分大小写，
+    # POSIX 设备名区分大小写。按当前平台选一对等价写法，保证跨平台一致。
+    orig = serial_ctl.IS_WINDOWS
+    try:
+        if serial_ctl.IS_WINDOWS:
+            port, same_port = "COM3", "com3"
+        else:
+            port, same_port = "/dev/ttyUSB0", "ttyUSB0"
+        st, msg = serial_ctl.probe_port_status(port, 115200, self_port=same_port)
+        check("同端口 -> self", st == "self", "%s %s" % (st, msg))
+        check("不误报占用", "占用" not in msg, msg)
+    finally:
+        serial_ctl.IS_WINDOWS = orig
 
 
 def test_paginate():

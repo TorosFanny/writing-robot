@@ -90,9 +90,16 @@ NixOS 配置里引用（`flake.nix` 的 inputs 里加本仓库）：
 | `fontDir`            | 设置会话变量 `WRITING_ROBOT_FONT_DIR`                                           |
 | `package`            | 默认用 flake 的 `packages.default`，可换成 `self.packages.<system>.writing-robot` |
 
-> 说明：本机（Windows）没有 Nix 环境，`flake.nix` **未在本机求值/构建过**，  
-> 首次使用请先 `nix flake check`。若你的 nixpkgs 不认 `format = "pyproject"`，  
-> 按文件内注释换成 `pyproject = true; build-system = [ ... ]; dependencies = [ ... ];`。
+> 已在 NixOS（nix 2.35）上实测：`nix flake check`、`nix run . -- --info`、  
+> `nix build .#writing-robot`、`nix develop` 均通过。`flake.lock` 已提交，输入被固定。  
+>
+> **关于 nixpkgs 输入**：为绕开部分网络环境下 GitHub tarball 下载缓慢/截断的问题，  
+> `flake.nix` 默认用本机可达的 git 镜像 `git://istoreos/nixpkgs?ref=nixos-unstable&shallow=1`，  
+> 具体版本由 `flake.lock` 锁定（可复现）。在能正常访问 GitHub 的机器上，把该输入改回  
+> `github:NixOS/nixpkgs/nixos-unstable` 再执行 `nix flake update` 即可。  
+>
+> **关于 Python 打包**：新版 nixpkgs 已移除 `pyproject-build-hook`，  
+> 现用 `pyproject = true; build-system = [ setuptools ]; dependencies = [ ... ];`。
 
 ## 四个标签页
 
