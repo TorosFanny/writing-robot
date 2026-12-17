@@ -17,7 +17,7 @@ from tkinter import ttk, filedialog, messagebox
 
 import gcode
 import paths
-from gcode import MotionConfig, strokes_to_gcode
+from gcode import MotionConfig, stroke_travel, strokes_to_gcode
 from gfont import (GFont, Layout, clamp_start_page, missing_chars, paginate_text,
                     text_to_strokes_multi)
 from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
@@ -51,7 +51,7 @@ class App(tk.Tk):
     PERSIST_KEYS = (
         "jog", "feed", "zup", "zdown", "zspeed", "cmd",
         "ox", "oy", "pw", "ph", "margin", "lines", "fill",
-        "track", "step", "simp", "smooth", "seed", "home",
+        "track", "step", "simp", "smooth", "seed", "home", "optorder",
     )
 
     def __init__(self):
@@ -319,6 +319,9 @@ class App(tk.Tk):
         self.home_var = tk.BooleanVar(value=self._saved("home", True))
         ttk.Checkbutton(left, text="每页写完回原点", variable=self.home_var).pack(anchor="w",
                                                                               pady=4)
+        self.optorder_var = tk.BooleanVar(value=self._saved("optorder", True))
+        ttk.Checkbutton(left, text="优化笔顺（减少抬笔空行程）",
+                        variable=self.optorder_var).pack(anchor="w", pady=(0, 4))
 
         btns = ttk.Frame(left)
         btns.pack(fill="x", pady=8)
@@ -857,13 +860,24 @@ class App(tk.Tk):
         # 切页：每页 want_lines 行；分页与渲染共用同一套逐字定位（含字体选择与墨迹宽度）
         chunks = paginate_text(text, layout, want_lines, fonts=self.fonts,
                                mode=self._mix_mode(), seed=seed)
+        opt = bool(self.optorder_var.get())
         pages = []
         raw_pts = 0
+        travel_raw = 0.0
+        travel_opt = 0.0
         for chunk in chunks:
+            if opt:
+                # 先按字体原始顺序渲染一遍，只用来统计优化前的空行程（不生成 G-code）
+                plain = text_to_strokes_multi(chunk, self.fonts, layout,
+                                              mode=self._mix_mode(), seed=seed)
+                travel_raw += stroke_travel(plain)
             strokes = text_to_strokes_multi(chunk, self.fonts, layout,
-                                            mode=self._mix_mode(), seed=seed)
+                                            mode=self._mix_mode(), seed=seed,
+                                            optimize=opt)
             if not strokes:
                 continue
+            if opt:
+                travel_opt += stroke_travel(strokes)
             raw_pts += sum(len(s.points) for s in strokes)
             lines = strokes_to_gcode(strokes, self.cfg, step=step,
                                      go_home=self.home_var.get(), simplify=simp,
@@ -896,6 +910,10 @@ class App(tk.Tk):
         if simp > 0:
             self.log("折线简化容差 %.3f mm：原始点 %d → 精简后 %d 条 G1（少发 %d 条）" % (
                 simp, raw_pts, total_lines, max(0, raw_pts - total_lines)))
+        if opt and travel_raw > 0:
+            self.log("笔顺优化：抬笔空行程 %.1f → %.1f mm（少走 %.1f%%）" % (
+                travel_raw, travel_opt,
+                (1.0 - travel_opt / travel_raw) * 100.0))
         return True
 
     def _show_page(self, idx):

@@ -15,7 +15,7 @@ import os
 import sys
 
 import paths
-from gcode import MotionConfig, strokes_to_gcode
+from gcode import MotionConfig, stroke_travel, strokes_to_gcode
 from gfont import GFont, Layout, text_to_strokes
 
 VERSION = "0.2.0"
@@ -81,7 +81,8 @@ def _cmd_render(args) -> int:
         print("字体缺字: %s" % " ".join(missing), file=sys.stderr)
     layout = Layout(size=args.size, origin_x=args.origin_x, origin_y=args.origin_y,
                     tracking=args.tracking, line_height=args.line_height)
-    strokes = text_to_strokes(args.text, font, layout)
+    strokes = text_to_strokes(args.text, font, layout,
+                              optimize=not args.no_optimize_order)
     lines = strokes_to_gcode(strokes, MotionConfig(), step=args.step,
                              go_home=not args.no_home, smooth=args.smooth)
     out = "\n".join(lines) + "\n"
@@ -91,6 +92,12 @@ def _cmd_render(args) -> int:
         print("字体 %s v%d / %d 字形 | 笔画 %d 条 | G-code %d 行 -> %s" % (
             os.path.basename(args.font), font.version, len(font.glyphs),
             len(strokes), len(lines), args.out))
+        if not args.no_optimize_order:
+            plain = text_to_strokes(args.text, font, layout)
+            t0, t1 = stroke_travel(plain), stroke_travel(strokes)
+            if t0 > 0:
+                print("笔顺优化：抬笔空行程 %.1f → %.1f mm（少走 %.1f%%）" % (
+                    t0, t1, (1.0 - t1 / t0) * 100.0))
     else:
         sys.stdout.write(out)
     return 0
@@ -120,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smooth", type=float, default=0.0,
                    help="笔画平滑强度 0~1，0 = 不平滑（手写抖动可用 0.3）")
     p.add_argument("--no-home", action="store_true", help="结尾不回原点")
+    p.add_argument("--no-optimize-order", action="store_true",
+                   help="不重排笔画顺序（默认会在每个字内部优化笔顺以减少抬笔空行程）")
     return p
 
 

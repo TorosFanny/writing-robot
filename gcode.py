@@ -155,6 +155,83 @@ class Stroke:
         return Stroke([p for p, k in zip(pts, keep) if k])
 
 
+def stroke_travel(strokes: List[Stroke], start: Point = None) -> float:
+    """按给定顺序书写时的抬笔空行程总长(mm)。
+
+    start 为落笔前笔尖所在位置；None 表示不计入第一笔的定位距离。
+    """
+    total = 0.0
+    cur = start
+    for s in strokes:
+        pts = s.points
+        if not pts:
+            continue
+        if cur is not None:
+            total += ((pts[0][0] - cur[0]) ** 2 + (pts[0][1] - cur[1]) ** 2) ** 0.5
+        cur = pts[-1]
+    return total
+
+
+def _two_opt(order: List[Stroke], start: Point = None,
+             max_rounds: int = 8) -> List[Stroke]:
+    """2-opt 局部改进：反转一段连续笔画（同时翻转每笔方向）若能缩短空行程则采纳。"""
+    best = order
+    best_cost = stroke_travel(best, start)
+    n = len(best)
+    improved = True
+    rounds = 0
+    while improved and rounds < max_rounds:
+        improved = False
+        rounds += 1
+        for i in range(n - 1):
+            for j in range(i + 1, n):
+                cand = (best[:i]
+                        + [Stroke(list(reversed(s.points)))
+                           for s in reversed(best[i:j + 1])]
+                        + best[j + 1:])
+                cost = stroke_travel(cand, start)
+                if cost < best_cost - 1e-9:
+                    best, best_cost = cand, cost
+                    improved = True
+    return best
+
+
+def optimize_strokes(strokes: List[Stroke], start: Point = None,
+                     two_opt: bool = True) -> List[Stroke]:
+    """重排笔画顺序并允许整笔反向，使抬笔空行程最短。
+
+    字体里的笔画顺序来自骨架化的栅格扫描顺序（从上到下、从左到右），
+    与真实笔顺无关，笔尖会在纸上上下乱跳。这里用「最近邻 + 2-opt」重排：
+      1. 每步从剩余笔画里挑起点（或终点）离当前笔尖最近的一条，必要时整笔反向；
+      2. 再用 2-opt 反转连续区间做局部改进。
+    只改顺序与方向，**不改动任何点坐标**，字形完全不变。
+    start 为落笔前笔尖位置（跨字衔接用），None 表示第一笔位置自由。
+    """
+    work = [Stroke(list(s.points)) for s in strokes if len(s.points) >= 2]
+    if len(work) < 2:
+        return work
+    left = list(range(len(work)))
+    order: List[Stroke] = []
+    cur = start
+    while left:
+        best_i, best_rev, best_d = left[0], False, None
+        for i in left:
+            pts = work[i].points
+            for rev in (False, True):
+                q = pts[-1] if rev else pts[0]
+                d = 0.0 if cur is None else \
+                    ((q[0] - cur[0]) ** 2 + (q[1] - cur[1]) ** 2) ** 0.5
+                if best_d is None or d < best_d:
+                    best_d, best_i, best_rev = d, i, rev
+        left.remove(best_i)
+        s = work[best_i]
+        if best_rev:
+            s = Stroke(list(reversed(s.points)))
+        order.append(s)
+        cur = s.points[-1]
+    return _two_opt(order, start) if two_opt else order
+
+
 def strokes_to_gcode(strokes: List[Stroke], cfg: MotionConfig,
                      step: float = 0.0, go_home: bool = True,
                      simplify: float = 0.0, smooth: float = 0.0) -> List[str]:

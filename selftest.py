@@ -12,7 +12,8 @@ import sys
 import gcode
 import paths
 import serial_ctl
-from gcode import MotionConfig, Stroke, strokes_to_gcode
+from gcode import (MotionConfig, Stroke, optimize_strokes, stroke_travel,
+                    strokes_to_gcode)
 from gfont import (Layout, clamp_start_page, missing_chars, paginate_text,
                     text_to_strokes, text_to_strokes_multi)
 
@@ -579,6 +580,64 @@ def test_start_page():
     check("字符串页码可转换", clamp_start_page("2", 5) == 2)
 
 
+def test_stroke_order():
+    """笔顺优化：只改顺序与方向，不改点坐标；空行程显著变短。"""
+    print("[笔顺优化]")
+    # 四条互相远离的短横，字体原始顺序故意排成「上下乱跳」
+    raw = [
+        Stroke([(0.0, 0.0), (10.0, 0.0)]),      # 顶部
+        Stroke([(0.0, 90.0), (10.0, 90.0)]),    # 底部
+        Stroke([(0.0, 20.0), (10.0, 20.0)]),    # 靠上
+        Stroke([(0.0, 70.0), (10.0, 70.0)]),    # 靠下
+    ]
+    before = stroke_travel(raw)
+    opt = optimize_strokes(raw)
+    after = stroke_travel(opt)
+    check("笔画数不变", len(opt) == len(raw), "%d vs %d" % (len(opt), len(raw)))
+    check("空行程显著变短", after < before * 0.5,
+          "%.1f -> %.1f" % (before, after))
+    # 点集完全一致（只是顺序/方向变了）
+    def norm(s):
+        return sorted((round(x, 6), round(y, 6)) for x, y in s.points)
+    check("点坐标未被改动",
+          sorted(norm(s) for s in opt) == sorted(norm(s) for s in raw))
+    # 原始输入不被就地修改
+    check("不修改传入的笔画", raw[0].points[0] == (0.0, 0.0))
+
+    # 单笔/空输入
+    check("单笔原样返回", len(optimize_strokes([Stroke([(0.0, 0.0), (1.0, 1.0)])])) == 1)
+    check("空输入返回空", optimize_strokes([]) == [])
+
+    # 反向确实被使用：两条笔画首尾相接时，反向后空行程为 0
+    pair = [Stroke([(0.0, 0.0), (10.0, 0.0)]),
+            Stroke([(30.0, 0.0), (10.0, 0.0)])]
+    check("会整笔反向以缩短空行程", stroke_travel(optimize_strokes(pair)) < 1e-6,
+          "%.3f" % stroke_travel(optimize_strokes(pair)))
+
+    # 起点衔接：给定上一字笔尖位置时，第一笔应靠近它
+    far = [Stroke([(100.0, 100.0), (110.0, 100.0)]),
+           Stroke([(0.0, 0.0), (10.0, 0.0)])]
+    check("按起点选第一笔",
+          optimize_strokes(far, start=(0.0, 0.0))[0].points[0] == (0.0, 0.0))
+
+    # 排版层：optimize=True 时字形不变、笔画数不变、空行程变短
+    font = _FakeFontT()
+    lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, tracking=0.0,
+                 line_height=14.0, page_width=100.0)
+    plain = text_to_strokes("丁丁", font, lay)
+    tuned = text_to_strokes("丁丁", font, lay, optimize=True)
+    check("排版优化后笔画数不变", len(tuned) == len(plain),
+          "%d vs %d" % (len(tuned), len(plain)))
+    check("排版优化后空行程不增",
+          stroke_travel(tuned) <= stroke_travel(plain) + 1e-6,
+          "%.3f -> %.3f" % (stroke_travel(plain), stroke_travel(tuned)))
+    check("排版优化不改变点集",
+          sorted(norm(s) for s in tuned) == sorted(norm(s) for s in plain))
+    # 默认关闭，保持既有行为
+    check("默认不优化", stroke_travel(text_to_strokes("丁丁", font, lay))
+          == stroke_travel(plain))
+
+
 def main():
     test_gcode()
     test_layout()
@@ -594,6 +653,7 @@ def main():
     test_paths()
     test_font_dir_memory()  # 含界面配置(ui)读写自检
     test_start_page()
+    test_stroke_order()
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))
         return 1

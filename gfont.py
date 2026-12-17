@@ -24,7 +24,7 @@ import struct
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
-from gcode import Stroke
+from gcode import Stroke, optimize_strokes
 
 Point = Tuple[float, float]
 
@@ -318,12 +318,16 @@ def _char_width(ch: str, font: Optional[GFont], layout: Layout) -> float:
 
 
 def _glyph_strokes(font: GFont, ch: str, cur_x: float, cur_y: float,
-                   size: float) -> List[Stroke]:
+                   size: float, optimize: bool = False,
+                   start: Optional[Point] = None) -> List[Stroke]:
     """把单个字形按给定字高放到 (cur_x, cur_y) 处。
 
     X 用该字形自身墨迹左边缘对齐 cur_x —— 字迹紧贴、消除左侧空隙；
     Y 仍按整份字体包围盒定位 —— 保证所有字落在同一条基线上。
     坐标方向：字体内部 y 向下为正，机器坐标系 y 同样向下为正，**不翻转**。
+
+    optimize=True 时在**字内部**重排笔画顺序（最近邻 + 2-opt）以减少抬笔空行程；
+    字的先后顺序不变，start 为上一字写完时笔尖位置，用于跨字衔接。
     """
     g = font.glyph(ch)
     if g is None:
@@ -339,6 +343,8 @@ def _glyph_strokes(font: GFont, ch: str, cur_x: float, cur_y: float,
             y = cur_y + (fy - ymin_font) * scale
             pts.append((x, y))
         out.append(Stroke(pts))
+    if optimize and len(out) > 1:
+        out = optimize_strokes(out, start=start)
     return out
 
 
@@ -421,14 +427,17 @@ class _Cursor:
         return (font, x, y, w)
 
 
-def text_to_strokes(text: str, font: GFont, layout: Layout) -> List[Stroke]:
+def text_to_strokes(text: str, font: GFont, layout: Layout,
+                    optimize: bool = False) -> List[Stroke]:
     """把文本渲染为笔画(mm)：按每个字形真实墨迹宽度紧贴排版。
 
     字间距=0 时相邻字的墨迹边缘相接；滑块值作为额外间隙叠加。
     layout.page_width 有值时自动换行。
+    optimize=True 时在每个字内部重排笔画顺序以减少抬笔空行程（字的先后不变）。
     """
     strokes: List[Stroke] = []
     cursor = _Cursor(layout, [font], mode="first")
+    pen: Optional[Point] = None
     for ch in text:
         if ch == "\n":
             cursor.newline()
@@ -437,13 +446,18 @@ def text_to_strokes(text: str, font: GFont, layout: Layout) -> List[Stroke]:
             cursor.space()
             continue
         _font, x, y, _w = cursor.step(ch)
-        strokes.extend(_glyph_strokes(font, ch, x, y, layout.size))
+        gs = _glyph_strokes(font, ch, x, y, layout.size,
+                            optimize=optimize, start=pen)
+        if gs:
+            pen = gs[-1].points[-1] if gs[-1].points else pen
+        strokes.extend(gs)
     return strokes
 
 
 def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
                           mode: str = "rotate",
-                          seed: Optional[int] = None) -> List[Stroke]:
+                          seed: Optional[int] = None,
+                          optimize: bool = False) -> List[Stroke]:
     """多字体混排：逐字在多套字体间切换，模仿人写字的字体变化。
 
     mode:
@@ -451,12 +465,14 @@ def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
       "rotate" —— 逐字轮换（相邻字必然不同，观感最像换手）
       "random" —— 随机挑（seed 可复现）
     某套字体缺字时自动回退到有该字的字体。排版按真实墨迹宽度紧贴。
+    optimize=True 时在每个字内部重排笔画顺序以减少抬笔空行程（字的先后不变）。
     """
     fonts = [f for f in fonts if f is not None]
     if not fonts:
         return []
     strokes: List[Stroke] = []
     cursor = _Cursor(layout, fonts, mode=mode, seed=seed)
+    pen: Optional[Point] = None
     for ch in text:
         if ch == "\n":
             cursor.newline()
@@ -467,7 +483,11 @@ def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
         font, x, y, _w = cursor.step(ch)
         if font is None:
             continue
-        strokes.extend(_glyph_strokes(font, ch, x, y, layout.size))
+        gs = _glyph_strokes(font, ch, x, y, layout.size,
+                            optimize=optimize, start=pen)
+        if gs:
+            pen = gs[-1].points[-1] if gs[-1].points else pen
+        strokes.extend(gs)
     return strokes
 
 
