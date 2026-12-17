@@ -392,7 +392,10 @@ def test_self_port():
     # 端口名大小写归一化是平台相关的：Windows 的 COM 口不区分大小写，
     # POSIX 设备名区分大小写。按当前平台选一对等价写法，保证跨平台一致。
     orig = serial_ctl.IS_WINDOWS
+    orig_has_serial = serial_ctl.HAS_SERIAL
     try:
+        # 这条路径在 open 之前短路，不需要真的装 pyserial
+        serial_ctl.HAS_SERIAL = True
         if serial_ctl.IS_WINDOWS:
             port, same_port = "COM3", "com3"
         else:
@@ -402,6 +405,7 @@ def test_self_port():
         check("不误报占用", "占用" not in msg, msg)
     finally:
         serial_ctl.IS_WINDOWS = orig
+        serial_ctl.HAS_SERIAL = orig_has_serial
 
 
 def test_paginate():
@@ -433,6 +437,34 @@ def test_paginate():
     # 全部内容不丢：分页后字符总数 = 原文
     joined = "".join(pages).replace("\n", "")
     check("分页不丢字", joined == text, joined)
+
+
+def test_paginate_multifont_wrap():
+    """回归：多字体混排 + 自动换行触发换页时，分页与渲染的字体序列必须一致。
+
+    旧实现在换页前已为触发换页的字挑过字体，换页后又重置了随机种子，
+    却没有为这个字重挑，导致它与渲染时用的字体错开一格、宽度不同，
+    渲染出的某一页会比分页算出的多一行（用户反馈的“16 行写成 17 行”）。
+    """
+    print("[混排分页行数]")
+    fonts = [_FakeFont(), _FakeFont2()]
+    lay = Layout(size=10.0, origin_x=0.0, origin_y=0.0, tracking=1.0,
+                 line_height=14.0, page_width=18.0)
+    text = ('一\n二\n\n 一一二二 一一二二二二一一二二二一\n'
+            '二一一一一一二一二二二一一一一二二一一一二二一  二一\n'
+            '二一一一二一一')
+    pages = paginate_text(text, lay, 2, fonts=fonts, mode="random", seed=5)
+    ok = True
+    worst = []
+    for i, chunk in enumerate(pages):
+        st = text_to_strokes_multi(chunk, fonts, lay, mode="random", seed=5)
+        rows = set(int((s.points[0][1] - lay.origin_y) / lay.line_height + 1e-6)
+                   for s in st if s.points)
+        worst.append(sorted(rows))
+        if rows and max(rows) >= 2:
+            ok = False
+    check("每页渲染不超 2 行", ok, str(worst))
+    check("混排分页不丢字", "".join(pages) == text, str(pages))
 
 
 def test_pause_resume():
@@ -552,6 +584,7 @@ def main():
     test_layout()
     test_orientation()
     test_paginate()
+    test_paginate_multifont_wrap()
     test_fit_page()
     test_multi_font()
     test_error_classify()

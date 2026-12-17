@@ -518,6 +518,15 @@ def paginate_text(text: str, layout: Layout, lines_per_page: int,
             x = layout.origin_x
             if line_idx >= lines_per_page:
                 new_page()
+                # 关键：触发换页的这个字属于新页，而渲染新页时会用**重置后的**
+                # chooser 重新为它的第一个字挑字体。分页这里已经在换页前 pick 过
+                # 一次（用的是旧序列），若不重挑，分页与渲染的字体序列就错开一格，
+                # 宽度随之不同，渲染出的页数/行数会比分页算出的多一行（17 行 bug）。
+                if ch not in (" ", "\t"):
+                    font = chooser.pick(ch)
+                    w = _char_width(ch, font, layout)
+                else:
+                    w = _char_width(" ", None, layout)
         cur.append(ch)
         x += w
 
