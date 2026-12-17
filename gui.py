@@ -34,6 +34,15 @@ AUTO_CONNECT_RETRY_MS = 2000
 
 
 class App(tk.Tk):
+    # 这些控件的值会在退出时保存、启动时恢复。命名约定：变量名 = "<key>_var"；
+    # 文字框(text) 与已加载字体列表(loaded_fonts) 另外单独处理。
+    # 串口(port/baud) 和自动连接(auto_connect) 沿用 paths 里原有的扁平键。
+    PERSIST_KEYS = (
+        "jog", "feed", "zup", "zdown", "zspeed", "cmd",
+        "ox", "oy", "pw", "ph", "margin", "lines", "fill",
+        "track", "step", "simp", "smooth", "seed", "home",
+    )
+
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
@@ -41,6 +50,8 @@ class App(tk.Tk):
         self.minsize(960, 620)
 
         self.cfg = MotionConfig()
+        self._ui_cache = paths.load_ui()   # 上次保存的界面配置，启动时只读一次
+        self._save_job = None              # 延迟保存的 after 句柄
         self.fonts = []                 # 已加载的字体（可多套，用于混排）
         self.font_dir = tk.StringVar(value=paths.start_font_dir())
         self.auto_conn_var = tk.BooleanVar(
@@ -63,6 +74,7 @@ class App(tk.Tk):
         self.ctl = Controller(self._on_ctl_event)
 
         self._build_ui()
+        self._restore_fonts()
         self._refresh_ports()
         self._pump_id = self.after(80, self._pump_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -113,6 +125,51 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(self, maximum=100)
         self.progress.pack(fill="x", padx=10, pady=(0, 8))
 
+        # 任何可调参数变化都安排一次延迟保存；trace 可叠加，不影响布局刷新 trace
+        for key in self.PERSIST_KEYS:
+            getattr(self, key + "_var").trace_add("write", self._schedule_save)
+        self.text_box.bind("<KeyRelease>", self._schedule_save)
+        # 串口/波特率仍用原有扁平键，波特率改了就记住（不必等到连接成功）
+        self.baud_var.trace_add("write", lambda *_a: paths.set_setting(
+            paths.CFG_KEY_BAUD, str(self.baud_var.get())))
+
+    # ---------- 配置持久化 ----------
+    def _saved(self, key, default):
+        """读取上次保存的界面值；按 default 类型强制转换，缺失/损坏时兜底"""
+        v = self._ui_cache.get(key, default)
+        if v is None:
+            return default
+        try:
+            if isinstance(default, bool):
+                return v if isinstance(v, bool) else bool(int(v))
+            if isinstance(default, int):
+                return int(v)
+            if isinstance(default, float):
+                return float(v)
+            return str(v)
+        except (ValueError, TypeError):
+            return default
+
+    def _schedule_save(self, *_args):
+        """参数变化后防抖写盘：连续修改只在最后一次 400ms 后落盘一次"""
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._save_job = self.after(400, self._save_ui_state)
+
+    def _save_ui_state(self):
+        """把当前所有可调参数、文字、已加载字体列表写进用户配置"""
+        self._save_job = None
+        if not self.winfo_exists():
+            return
+        values = {k: getattr(self, k + "_var").get() for k in self.PERSIST_KEYS}
+        values["text"] = self.text_box.get("1.0", "end-1c")
+        values["loaded_fonts"] = [f.path for f in self.fonts]
+        if paths.save_ui(values) is None:
+            self.log("[警告] 界面配置未能保存（%s）" % paths.config_file())
+
     # ---------- 手动控制 ----------
     def _build_tab_manual(self, nb):
         f = ttk.Frame(nb, padding=12)
@@ -121,7 +178,7 @@ class App(tk.Tk):
         left = ttk.LabelFrame(f, text="点动 (mm)", padding=10)
         left.pack(side="left", fill="y")
 
-        self.jog_var = tk.DoubleVar(value=5.0)
+        self.jog_var = tk.DoubleVar(value=self._saved("jog", 5.0))
         ttk.Label(left, text="步长:").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(left, from_=0.1, to=50, increment=0.5, textvariable=self.jog_var,
                     width=8).grid(row=0, column=1, padx=4)
@@ -149,10 +206,10 @@ class App(tk.Tk):
         right = ttk.LabelFrame(f, text="运动参数", padding=10)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
 
-        self.feed_var = tk.DoubleVar(value=self.cfg.feed)
-        self.zup_var = tk.DoubleVar(value=self.cfg.z_up)
-        self.zdown_var = tk.DoubleVar(value=self.cfg.z_down)
-        self.zspeed_var = tk.DoubleVar(value=self.cfg.z_speed)
+        self.feed_var = tk.DoubleVar(value=self._saved("feed", self.cfg.feed))
+        self.zup_var = tk.DoubleVar(value=self._saved("zup", self.cfg.z_up))
+        self.zdown_var = tk.DoubleVar(value=self._saved("zdown", self.cfg.z_down))
+        self.zspeed_var = tk.DoubleVar(value=self._saved("zspeed", self.cfg.z_speed))
         rows = [
             ("写字速度 F (mm/min)", self.feed_var),
             ("抬笔高度 Z (mm)", self.zup_var),
@@ -167,7 +224,7 @@ class App(tk.Tk):
                                                        columnspan=2, sticky="ew", pady=10)
         ttk.Label(right, text="发送单条 G-code:").grid(row=len(rows) + 1, column=0,
                                                      sticky="w")
-        self.cmd_var = tk.StringVar(value="G90")
+        self.cmd_var = tk.StringVar(value=str(self._saved("cmd", "G90")))
         ent = ttk.Entry(right, textvariable=self.cmd_var, width=30)
         ent.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="ew", pady=4)
         ent.bind("<Return>", lambda e: self._send_one())
@@ -191,23 +248,23 @@ class App(tk.Tk):
         ttk.Label(left, text="要写的文字:").pack(anchor="w")
         self.text_box = tk.Text(left, width=32, height=6, wrap="char")
         self.text_box.pack(fill="y", pady=4)
-        self.text_box.insert("1.0", "你好")
+        self.text_box.insert("1.0", str(self._saved("text", "你好")))
 
         page = ttk.LabelFrame(left, text="页面与排版（行距/字高自动计算）", padding=8)
         page.pack(fill="x", pady=6)
 
         # 默认值：页面原点 (0,0)、107×158 mm、边距 0、16 行、字间距 0
-        self.ox_var = tk.DoubleVar(value=0.0)
-        self.oy_var = tk.DoubleVar(value=0.0)
-        self.pw_var = tk.DoubleVar(value=107.0)
-        self.ph_var = tk.DoubleVar(value=158.0)
-        self.margin_var = tk.DoubleVar(value=0.0)
-        self.lines_var = tk.IntVar(value=16)
-        self.fill_var = tk.DoubleVar(value=0.75)
-        self.track_var = tk.DoubleVar(value=0.0)
-        self.step_var = tk.DoubleVar(value=0.0)
-        self.simp_var = tk.DoubleVar(value=0.05)
-        self.smooth_var = tk.DoubleVar(value=0.3)
+        self.ox_var = tk.DoubleVar(value=self._saved("ox", 0.0))
+        self.oy_var = tk.DoubleVar(value=self._saved("oy", 0.0))
+        self.pw_var = tk.DoubleVar(value=self._saved("pw", 107.0))
+        self.ph_var = tk.DoubleVar(value=self._saved("ph", 158.0))
+        self.margin_var = tk.DoubleVar(value=self._saved("margin", 0.0))
+        self.lines_var = tk.IntVar(value=self._saved("lines", 16))
+        self.fill_var = tk.DoubleVar(value=self._saved("fill", 0.75))
+        self.track_var = tk.DoubleVar(value=self._saved("track", 0.0))
+        self.step_var = tk.DoubleVar(value=self._saved("step", 0.0))
+        self.simp_var = tk.DoubleVar(value=self._saved("simp", 0.05))
+        self.smooth_var = tk.DoubleVar(value=self._saved("smooth", 0.3))
 
         rows = [
             ("页面原点 X", self.ox_var),
@@ -229,7 +286,7 @@ class App(tk.Tk):
 
         ttk.Label(page, text="随机种子(0=每次不同)").grid(row=len(rows), column=0,
                                                      sticky="w", pady=1)
-        self.seed_var = tk.IntVar(value=0)
+        self.seed_var = tk.IntVar(value=self._saved("seed", 0))
         ttk.Entry(page, textvariable=self.seed_var, width=10).grid(
             row=len(rows), column=1, padx=4)
 
@@ -237,7 +294,7 @@ class App(tk.Tk):
         self.lbl_layout.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w",
                              pady=(6, 0))
 
-        self.home_var = tk.BooleanVar(value=True)
+        self.home_var = tk.BooleanVar(value=self._saved("home", True))
         ttk.Checkbutton(left, text="每页写完回原点", variable=self.home_var).pack(anchor="w",
                                                                               pady=4)
 
@@ -640,6 +697,35 @@ class App(tk.Tk):
         elif not loaded and skipped:
             messagebox.showinfo("字体", "选中的字体都已经在混排列表里了")
 
+    def _restore_fonts(self):
+        """启动时静默恢复上次加载的混排字体；失效文件跳过，不弹框打扰"""
+        saved = paths.get_ui("loaded_fonts", [])
+        if not isinstance(saved, list):
+            return
+        ok, missing = [], []
+        have = {os.path.normcase(os.path.abspath(f.path)) for f in self.fonts}
+        for p in saved:
+            if not isinstance(p, str):
+                continue
+            key = os.path.normcase(os.path.abspath(p))
+            if key in have:
+                continue
+            if not os.path.isfile(p):
+                missing.append(os.path.basename(p))
+                continue
+            try:
+                self.fonts.append(GFont.load(p))
+                have.add(key)
+                ok.append(os.path.basename(p))
+            except Exception:
+                missing.append(os.path.basename(p))
+        if ok:
+            self._refresh_loaded()
+            self.log("已恢复上次加载的字体 %d 套：%s" % (len(ok), "、".join(ok)))
+        if missing:
+            self.log("上次的字体有 %d 个已失效，已跳过：%s"
+                     % (len(missing), "、".join(missing)))
+
     def _refresh_loaded(self):
         self.loaded_list.delete(0, "end")
         for f in self.fonts:
@@ -653,6 +739,8 @@ class App(tk.Tk):
                     len(self.fonts),
                     "、".join(os.path.basename(f.path) for f in self.fonts)),
                 foreground="#080")
+        # 字体增删/移动都会走到这里，顺带安排一次保存
+        self._schedule_save()
 
     def _remove_loaded(self):
         for i in sorted(self.loaded_list.curselection(), reverse=True):
@@ -1056,6 +1144,15 @@ class App(tk.Tk):
         d = self.font_dir.get().strip()
         if d and os.path.isdir(d) and d != (paths.remembered_font_dir() or ""):
             paths.remember_font_dir(d)
+        # 取消防抖定时器（否则窗口销毁后 400ms 的回调会去碰已销毁的控件），
+        # 然后把当前全部界面配置立即写盘，保证最后一次修改不丢
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._save_job = None
+        self._save_ui_state()
         # 取消还没跑的定时器，避免窗口销毁后还去碰控件
         for attr in ("_pump_id", "_auto_id"):
             aid = getattr(self, attr, None)

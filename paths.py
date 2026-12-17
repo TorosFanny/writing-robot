@@ -156,6 +156,37 @@ def set_setting(key: str, value) -> Optional[str]:
     return save_config(cfg)
 
 
+# ---- 界面配置（写字页/手动页的全部可调参数）----
+# 这些键值对统一放在 config.json 的 "ui" 子字典里，和上面的扁平键（port/baud/
+# font_dir/auto_connect）互不干扰；值由 GUI 传入，都是 JSON 可序列化的基本类型。
+CFG_KEY_UI = "ui"
+
+
+def load_ui() -> Dict[str, Any]:
+    """读取全部界面配置；缺失/损坏时返回空字典（调用方用各自默认值兜底）"""
+    ui = load_config().get(CFG_KEY_UI)
+    return ui if isinstance(ui, dict) else {}
+
+
+def get_ui(key: str, default=None):
+    """读取单个界面配置项（缺失或为 None 时返回 default）"""
+    v = load_ui().get(key, default)
+    return default if v is None else v
+
+
+def save_ui(values: Dict[str, Any]) -> Optional[str]:
+    """合并写入界面配置，保留其它键（含扁平键与未提到的 ui 子键）。
+
+    成功返回配置文件路径，失败返回 None（不致命）。
+    """
+    cfg = load_config()
+    ui = cfg.get(CFG_KEY_UI)
+    if not isinstance(ui, dict):
+        ui = {}
+    ui.update(values)
+    cfg[CFG_KEY_UI] = ui
+    return save_config(cfg)
+
 
 def remembered_font_dir() -> Optional[str]:
     """上次在界面里选过的字体目录；不存在或已失效时返回 None"""

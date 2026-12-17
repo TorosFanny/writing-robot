@@ -352,6 +352,33 @@ def test_font_dir_memory():
         check("单键写入不丢其它键", paths.load_config().get("baud") == "115200")
         paths.set_setting(paths.CFG_KEY_PORT, None)
         check("None 表示删除键", paths.get_setting(paths.CFG_KEY_PORT, "") == "")
+
+        # ---- 界面配置（写字页/手动页全部参数 + 字体列表）----
+        check("ui 初始为空", paths.load_ui() == {})
+        check("ui 缺键用默认值", paths.get_ui("track", 0.0) == 0.0)
+        paths.save_ui({"track": 1.5, "smooth": 0.4, "lines": 20,
+                       "home": False, "text": "你好世界",
+                       "loaded_fonts": ["/tmp/a.gfont", "/tmp/b.gfont"]})
+        check("ui 读回数值", paths.get_ui("track") == 1.5)
+        check("ui 读回整数", paths.get_ui("lines") == 20)
+        check("ui 读回布尔", paths.get_ui("home") is False)
+        check("ui 读回中文文本", paths.get_ui("text") == "你好世界")
+        check("ui 读回字体列表", paths.get_ui("loaded_fonts") ==
+              ["/tmp/a.gfont", "/tmp/b.gfont"])
+        # 增量写：只改一个键，其它界面键和扁平键都要保留
+        paths.save_ui({"track": 2.0})
+        check("ui 增量写保留其它 ui 键", paths.get_ui("smooth") == 0.4)
+        check("ui 增量写保留文本", paths.get_ui("text") == "你好世界")
+        check("ui 写入不破坏扁平键", paths.get_setting(paths.CFG_KEY_BAUD) == "115200")
+        check("ui 增量写保留字体列表", len(paths.get_ui("loaded_fonts", [])) == 2)
+        # 损坏的 ui 节点不应让读取崩溃
+        import json
+        with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"ui": "不是字典", "baud": "9600"}, f)
+        check("ui 损坏时返回空字典", paths.load_ui() == {})
+        check("ui 损坏时读键用默认值", paths.get_ui("track", 1.25) == 1.25)
+        check("ui 损坏时扁平键仍可读",
+              paths.get_setting(paths.CFG_KEY_BAUD) == "9600")
     finally:
         paths.config_dir, paths.config_file = old_dir, old_file
         import shutil
@@ -519,7 +546,7 @@ def main():
     test_self_port()
     test_pause_resume()
     test_paths()
-    test_font_dir_memory()
+    test_font_dir_memory()  # 含界面配置(ui)读写自检
     if FAILED:
         print("\n失败 %d 项: %s" % (len(FAILED), ", ".join(FAILED)))
         return 1
