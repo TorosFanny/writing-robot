@@ -491,6 +491,50 @@ def text_to_strokes_multi(text: str, fonts: List[GFont], layout: Layout,
     return strokes
 
 
+def text_to_strokes_multi_grouped(text: str, fonts: List[GFont], layout: Layout,
+                                  mode: str = "rotate", seed: Optional[int] = None,
+                                  optimize: bool = False
+                                  ) -> Tuple[List[List[Stroke]], List[Stroke]]:
+    """与 text_to_strokes_multi 完全一致的排版/选字/笔顺优化，
+    额外返回与 text 中每个字符一一对应的笔画分组。
+
+    返回一个二元组 (groups, strokes)：
+      groups[i] —— text[i] 对应的笔画（换行/空格/缺字为空列表）；
+      strokes   —— 所有笔画按顺序拼平后的列表，与直接调用
+                   text_to_strokes_multi 的结果完全相同。
+
+    用途：写字时从页面中间某个字起笔，只需取 groups[k:] 的笔画重新生成
+    G-code，前面已写完的字不再发送。
+    """
+    fonts = [f for f in fonts if f is not None]
+    if not fonts:
+        return ([], [])
+    cursor = _Cursor(layout, fonts, mode=mode, seed=seed)
+    pen: Optional[Point] = None
+    groups: List[List[Stroke]] = []
+    strokes: List[Stroke] = []
+    for ch in text:
+        if ch == "\n":
+            cursor.newline()
+            groups.append([])
+            continue
+        if ch in (" ", "\t"):
+            cursor.space()
+            groups.append([])
+            continue
+        font, x, y, _w = cursor.step(ch)
+        if font is None:
+            groups.append([])
+            continue
+        gs = _glyph_strokes(font, ch, x, y, layout.size,
+                            optimize=optimize, start=pen)
+        if gs:
+            pen = gs[-1].points[-1] if gs[-1].points else pen
+        strokes.extend(gs)
+        groups.append(gs)
+    return groups, strokes
+
+
 def paginate_text(text: str, layout: Layout, lines_per_page: int,
                   fonts: Optional[List[GFont]] = None,
                   mode: str = "rotate",

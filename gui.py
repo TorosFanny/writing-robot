@@ -19,7 +19,8 @@ import gcode
 import paths
 from gcode import MotionConfig, stroke_travel, strokes_to_gcode
 from gfont import (GFont, Layout, clamp_start_page, missing_chars, paginate_text,
-                    text_to_strokes, text_to_strokes_multi)
+                    text_to_strokes, text_to_strokes_multi,
+                    text_to_strokes_multi_grouped)
 from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
 APP_TITLE = "写字机器人控制台"
@@ -93,6 +94,9 @@ class App(tk.Tk):
         self._write_state = "idle"      # idle / writing / waiting / done
         self._write_page = 0            # 正在写/等待翻页的是第几页
         self._write_start = 0           # 本轮书写的起始页（从当前预览页开始）
+        self._page_start_char = {}      # 页号 -> 该页从哪个字开始写（默认 0）
+        self._start_choices = []        # 当前页可选字符在 text 中的下标
+        self._char_boxes = []           # 预览画布上每个字的点击热区（画布坐标）
         self._paused = False            # 书写中是否被用户暂停
         # 用时统计：当前页已用（暂停期间不计时）与上一页总用时
         self._last_page_elapsed = None  # 上一页写完的用时（秒），None=还没写完过
@@ -360,6 +364,21 @@ class App(tk.Tk):
                                    width=9)
         self.btn_next.pack(side="left")
 
+        # 从本页哪个字开始写：可点选预览上的字，也可在下拉框里选
+        startrow = ttk.Frame(left)
+        startrow.pack(fill="x", pady=(2, 2))
+        ttk.Label(startrow, text="本页起始字:").pack(side="left")
+        self.start_char_var = tk.StringVar()
+        self.start_char_combo = ttk.Combobox(startrow, textvariable=self.start_char_var,
+                                             state="readonly", width=10)
+        self.start_char_combo.pack(side="left", padx=4)
+        self.start_char_combo.bind("<<ComboboxSelected>>", self._on_start_char_combo)
+        ttk.Button(startrow, text="从第 1 字", command=self._reset_start_char,
+                   width=9).pack(side="left")
+        self.lbl_start_hint = ttk.Label(left, text="点预览上的字可设为起点；灰色=已写过，蓝色=待写",
+                                        foreground="#888", justify="left", wraplength=300)
+        self.lbl_start_hint.pack(fill="x", pady=(0, 2))
+
         self.btn_cont = ttk.Button(left, text="继续书写下一页", command=self._continue_write,
                                    state="disabled")
         self.btn_cont.pack(fill="x", pady=(2, 4))
@@ -377,6 +396,7 @@ class App(tk.Tk):
         self.canvas.pack(fill="both", expand=True)
         # 画布尺寸变化（首次布局/窗口缩放）时重绘，否则生成时宽度为 1 会画到可视区外
         self.canvas.bind("<Configure>", lambda e: self._draw_preview())
+        self.canvas.bind("<Button-1>", self._on_preview_click)
         self.lbl_preview = ttk.Label(right, text="尚未生成", foreground="#666")
         self.lbl_preview.pack(anchor="w", pady=4)
 
@@ -1066,18 +1086,21 @@ class App(tk.Tk):
                 plain = text_to_strokes_multi(chunk, self.fonts, layout,
                                               mode=self._mix_mode(), seed=seed)
                 travel_raw += stroke_travel(plain)
-            strokes = text_to_strokes_multi(chunk, self.fonts, layout,
-                                            mode=self._mix_mode(), seed=seed,
-                                            optimize=opt)
+            # 按字分组渲染：笔画列表与 chunk 的每个字符一一对应，
+            # 这样可以从任意字起笔（只发后面的笔画）。
+            char_strokes, strokes = text_to_strokes_multi_grouped(
+                chunk, self.fonts, layout, mode=self._mix_mode(), seed=seed,
+                optimize=opt)
             if not strokes:
                 continue
             if opt:
                 travel_opt += stroke_travel(strokes)
             raw_pts += sum(len(s.points) for s in strokes)
-            lines = strokes_to_gcode(strokes, self.cfg, step=step,
-                                     go_home=self.home_var.get(), simplify=simp,
-                                     smooth=smooth)
-            pages.append({"text": chunk, "strokes": strokes, "gcode": lines})
+            gparams = dict(step=step, go_home=self.home_var.get(),
+                           simplify=simp, smooth=smooth)
+            lines = strokes_to_gcode(strokes, self.cfg, **gparams)
+            pages.append({"text": chunk, "strokes": strokes, "gcode": lines,
+                          "char_strokes": char_strokes, "gparams": gparams})
 
         if not pages:
             messagebox.showwarning("无内容", "没有可书写的笔画（文字全是空格或字体缺字）")
@@ -1090,6 +1113,7 @@ class App(tk.Tk):
         self._write_state = "idle"
         self._paused = False
         self._write_page = 0
+        self._page_start_char = {}      # 重新生成后，各页起点恢复从头开始
         self._show_page(0)
 
         total_strokes = sum(len(p["strokes"]) for p in pages)
@@ -1124,6 +1148,7 @@ class App(tk.Tk):
         p = self.pages[idx]
         self.strokes = p["strokes"]
         self.gcode_lines = p["gcode"]
+        self._refresh_start_ui()
         self._update_nav()
         self._draw_preview()
         self.after(60, self._draw_preview)   # 首次布局完成后再画一次
@@ -1145,8 +1170,11 @@ class App(tk.Tk):
                              else "disabled")
         self.btn_next.config(state="normal" if (n and idle and self.page_idx < n - 1)
                              else "disabled")
-        # 按钮上直接标出起点页，翻页时同步更新，明确“从当前页开始写”
-        start_label = ("开始书写（第 %d 页）" % (self.page_idx + 1)) if n else "开始书写"
+        # 按钮上同时标出起点页和起始字，避免误从第一个字开始
+        sc = self._get_start_char()
+        where = ("第 %d 页" % (self.page_idx + 1)) + \
+                ("·第 %d 字" % (sc + 1) if sc > 0 else "")
+        start_label = ("开始书写（%s）" % where) if n else "开始书写"
         self.btn_start.config(state="normal" if (n and idle) else "disabled",
                               text=start_label)
         self.btn_cont.config(state="normal" if self._write_state == "waiting"
@@ -1163,6 +1191,105 @@ class App(tk.Tk):
         lh = max(1e-6, layout.line_height)
         rows = set(int((y - layout.origin_y) / lh + 1e-6) for y in ys)
         return len(rows)
+
+    # ---------- 从任意字开始书写 ----------
+    def _page_chars(self, idx=None):
+        """取当前（或指定）页的字符分组；旧数据没有分组时用整页笔画兜底。"""
+        if idx is None:
+            idx = self.page_idx
+        if not (0 <= idx < len(self.pages)):
+            return [], []
+        p = self.pages[idx]
+        groups = p.get("char_strokes")
+        text = p.get("text", "")
+        if groups is None or len(groups) != len(text):
+            groups = [p.get("strokes", [])] if p.get("strokes") else []
+        return text, groups
+
+    def _get_start_char(self, idx=None):
+        if idx is None:
+            idx = self.page_idx
+        return self._page_start_char.get(idx, 0)
+
+    def _refresh_start_ui(self):
+        """重建下拉框选项，并同步起点提示。"""
+        text, groups = self._page_chars()
+        self._start_choices = [i for i, g in enumerate(groups) if g]
+        values = ["%d %s" % (i + 1, text[i] if i < len(text) else "?")
+                  for i in self._start_choices]
+        self.start_char_combo["values"] = values
+        start = self._get_start_char()
+        if start in self._start_choices:
+            self.start_char_combo.current(self._start_choices.index(start))
+        else:
+            self.start_char_combo.set("")
+        if values:
+            self.lbl_start_hint.config(
+                text="起点：第 %d 字“%s”｜点预览上的字可改；灰=已写，蓝=待写"
+                     % (start + 1, text[start] if start < len(text) else "?"),
+                foreground="#b8860b")
+        else:
+            self.lbl_start_hint.config(
+                text="点预览上的字可设为起点；灰色=已写过，蓝色=待写",
+                foreground="#888")
+
+    def _set_start_char(self, char_idx, page_idx=None):
+        """把某字设为该页起点；空格/换行等无笔画的字顺延到下一个有笔画的字。"""
+        if page_idx is None:
+            page_idx = self.page_idx
+        _text, groups = self._page_chars(page_idx)
+        if not groups:
+            return
+        if char_idx < 0:
+            char_idx = 0
+        char_idx = min(char_idx, len(groups) - 1)
+        if not groups[char_idx]:
+            for j in range(char_idx, len(groups)):
+                if groups[j]:
+                    char_idx = j
+                    break
+            else:
+                for j in range(char_idx - 1, -1, -1):
+                    if groups[j]:
+                        char_idx = j
+                        break
+        self._page_start_char[page_idx] = char_idx
+        if page_idx == self.page_idx:
+            self._refresh_start_ui()
+            self._update_nav()
+            self._draw_preview()
+
+    def _reset_start_char(self):
+        if not self.pages:
+            return
+        self._set_start_char(0)
+
+    def _on_start_char_combo(self, _evt=None):
+        i = self.start_char_combo.current()
+        if 0 <= i < len(self._start_choices):
+            self._set_start_char(self._start_choices[i])
+
+    def _on_preview_click(self, evt):
+        """点预览画布上的字，把它设为本页起点。"""
+        if not hasattr(self, "_char_boxes") or not self._char_boxes:
+            return
+        x, y = evt.x, evt.y
+        # 优先命中所点字的外框；否则取中心最近且距离不太远的字
+        hit = None
+        for char_idx, x0, y0, x1, y1 in self._char_boxes:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                hit = char_idx
+                break
+        if hit is None:
+            best = None
+            for char_idx, x0, y0, x1, y1 in self._char_boxes:
+                d = ((x - (x0 + x1) / 2) ** 2 + (y - (y0 + y1) / 2) ** 2) ** 0.5
+                if best is None or d < best[0]:
+                    best = (d, char_idx)
+            if best is not None and best[0] < 40:
+                hit = best[1]
+        if hit is not None:
+            self._set_start_char(hit)
 
     def _draw_preview(self):
         c = self.canvas
@@ -1209,15 +1336,39 @@ class App(tk.Tk):
                 c.create_line(tx(lay.origin_x), ty(y),
                               tx(lay.origin_x + (lay.page_width or 0)), ty(y),
                               fill="#eee")
-        for s in self.strokes:
-            pts = []
-            for (x, y) in s.points:
-                pts.append(tx(x))
-                pts.append(ty(y))
-            if len(pts) >= 4:
-                c.create_line(*pts, fill="#1f6feb", width=1.5)
+        # 起点之前画浅灰（已写过），起点及之后画蓝色（本次会写）
+        text, groups = self._page_chars()
+        start = self._get_start_char()
+        self._char_boxes = []
+        for i, group in enumerate(groups):
+            color = "#1f6feb" if i >= start else "#d8d8d8"
+            bx0 = by0 = float("inf")
+            bx1 = by1 = float("-inf")
+            for s in group:
+                pts = []
+                for (x, y) in s.points:
+                    pts.append(tx(x))
+                    pts.append(ty(y))
+                    bx0, bx1 = min(bx0, pts[-2]), max(bx1, pts[-2])
+                    by0, by1 = min(by0, pts[-1]), max(by1, pts[-1])
+                if len(pts) >= 4:
+                    c.create_line(*pts, fill=color, width=1.5)
+            if bx0 <= bx1:
+                # 热区向外扩几像素，点字更容易命中
+                self._char_boxes.append(
+                    (i, bx0 - 4, by0 - 4, bx1 + 4, by1 + 4))
+        # 圈出起笔的那个字
+        for item in self._char_boxes:
+            if item[0] == start:
+                _, x0, y0, x1, y1 = item
+                c.create_rectangle(x0, y0, x1, y1, outline="#e67e22", width=2)
+                c.create_text(x0, max(8, y0 - 12), anchor="sw", fill="#e67e22",
+                              text="从此处起笔")
+                break
         c.create_text(8, 8, anchor="nw", fill="#666",
-                      text="X %.1f~%.1f  Y %.1f~%.1f mm" % (xmin, xmax, ymin, ymax))
+                      text="X %.1f~%.1f  Y %.1f~%.1f mm%s" % (
+                          xmin, xmax, ymin, ymax,
+                          "  |  从第 %d 字起写" % (start + 1) if start > 0 else ""))
 
     # ---------- 进度条用时统计 ----------
     def _current_elapsed(self) -> float:
@@ -1272,10 +1423,11 @@ class App(tk.Tk):
         return self._cur_elapsed
 
     def _start_write(self):
-        """从当前预览页开始书写（默认第 1 页）。
+        """从当前预览页的选中字开始书写（默认第 1 页第 1 字）。
 
-        用「上一页/下一页」翻到任意一页后点“开始书写”，即从那一页开始，
-        之后点“继续书写下一页”顺次往后。不弹确认框，直接开写。
+        翻到任意一页、再点选该页任意字后点“开始书写”，即从那个字开始；
+        之前已写过的字不会重发，方便意外中断后续写。之后点“继续书写下一页”
+        顺次往后（下一页默认从第 1 字开始）。不弹确认框，直接开写。
         """
         if not self._require_conn():
             return
@@ -1287,14 +1439,15 @@ class App(tk.Tk):
         if not self.pages:
             messagebox.showwarning("无内容", "没有可发送的指令")
             return
-        # 从当前预览页起写；page_idx 可能因翻页停在中途，先夹到合法范围
+        # 从当前预览页、当前选中的字起写；page_idx 可能因翻页停在中途，先夹到合法范围
         start = clamp_start_page(self.page_idx, len(self.pages))
+        start_char = self._get_start_char(start)
         self._write_start = start
         # 新一轮书写：清掉上一轮留下的“上一页用时”
         self._last_page_elapsed = None
         self._cur_elapsed = 0.0
         self._timer_t0 = None
-        self._send_page(start)
+        self._send_page(start, start_char)
 
     def _continue_write(self):
         """用户手动换好纸后点这个，才写下一页。"""
@@ -1311,23 +1464,36 @@ class App(tk.Tk):
             return
         self._send_page(nxt)
 
-    def _send_page(self, idx):
-        """发送第 idx 页。发送期间锁定翻页按钮。"""
+    def _send_page(self, idx, start_char=0):
+        """发送第 idx 页。start_char>0 时只发送该字及之后的笔画。"""
         self._write_page = idx
         self._write_state = "writing"
         self._paused = False
         self._show_page(idx)          # 预览跟着跳到正在写的那页
-        self.lbl_hint.config(text="正在书写第 %d / %d 页…" % (idx + 1, len(self.pages)),
-                             foreground="#080")
+        page = self.pages[idx]
+        groups = page.get("char_strokes") or []
+        if groups:
+            start_char = clamp_start_page(start_char, len(groups))
+            while start_char < len(groups) - 1 and not groups[start_char]:
+                start_char += 1
+        if start_char > 0 and groups:
+            subset = [s for g in groups[start_char:] for s in g]
+            lines = strokes_to_gcode(subset, self.cfg, **page["gparams"])
+            where = "第 %d 页·从第 %d 字“%s”" % (
+                idx + 1, start_char + 1,
+                page["text"][start_char] if start_char < len(page["text"]) else "?")
+        else:
+            lines = page["gcode"]
+            where = "第 %d 页" % (idx + 1)
+        self.lbl_hint.config(text="正在书写%s…" % where, foreground="#080")
         self.progress["value"] = 0
         self._start_page_timer()
-        self.ctl.run(self.pages[idx]["gcode"], "第 %d 页" % (idx + 1),
+        self.ctl.run(lines, where,
                      pen_up_line=gcode.pen_up(self.cfg),
                      pen_down_line=gcode.pen_down(self.cfg),
                      z_down=self.cfg.z_down)
         self._update_nav()
-        self.log("开始书写第 %d / %d 页（%d 条指令）" % (
-            idx + 1, len(self.pages), len(self.pages[idx]["gcode"])))
+        self.log("开始书写%s（%d 条指令）" % (where, len(lines)))
 
     def _toggle_pause(self):
         """书写中暂停 / 从暂停处继续。暂停时若笔在纸上会先抬笔。"""
