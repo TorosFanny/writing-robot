@@ -220,27 +220,56 @@ class Controller:
         self._pen_down_line: Optional[str] = None
         self._port: Optional[object] = None
         self._port_name: Optional[str] = None
+        # 任务代号：每次 run/emergency_stop/shutdown 都递增，
+        # 让「已排队但还没执行」或「已被中止」的旧任务发来的事件全部失效。
+        self._run_token = 0
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
+
+    def _drop_pending_runs(self):
+        """丢掉队列里尚未执行的 run 任务（保留连接/急停等控制项）。
+
+        没有这一步时，用户连续点几次“开始书写”，或急停后又点一次，
+        旧的整页指令会排在队列里，前一页写完立刻被重放一遍。
+        """
+        keep = []
+        while True:
+            try:
+                item = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] != "run":
+                keep.append(item)
+        for item in keep:
+            self._q.put(item)
 
     # ---------- 对外 API ----------
     def connect(self, port: str, baud: int = 115200):
         self._q.put(("connect", (port, baud)))
 
     def disconnect(self):
+        self._stop.set()
         self._pause.clear()
+        self._run_token += 1
+        self._drop_pending_runs()
         self._q.put(("disconnect", None))
 
     def run(self, lines: List[str], label: str = "任务",
             pen_up_line: Optional[str] = None,
             pen_down_line: Optional[str] = None,
-            z_down: Optional[float] = None):
-        """发送一批指令。
+            z_down: Optional[float] = None) -> int:
+        """发送一批指令，返回本次任务代号。
 
         pen_up_line / pen_down_line / z_down 用于「暂停」时安全抬笔、恢复时重新落笔；
         不传则暂停时只停止发送，不动笔。
+        新任务会丢弃队列里还没开始执行的旧任务，保证不会重放已取消的整页。
         """
-        self._q.put(("run", (lines, label, pen_up_line, pen_down_line, z_down)))
+        self._drop_pending_runs()
+        self._run_token += 1
+        token = self._run_token
+        self._q.put(("run", (token, lines, label,
+                             pen_up_line, pen_down_line, z_down)))
+        return token
 
     def pause(self):
         """暂停：当前这条指令发完后停下；若笔在纸上会先抬笔"""
@@ -257,6 +286,9 @@ class Controller:
     def emergency_stop(self):
         self._stop.set()
         self._pause.clear()
+        # 让在途任务和排队任务的事件全部失效，并清掉排队中的整页指令
+        self._run_token += 1
+        self._drop_pending_runs()
         self._q.put(("estop", None))
 
     @property
@@ -271,6 +303,8 @@ class Controller:
     def shutdown(self):
         self._stop.set()
         self._pause.clear()
+        self._run_token += 1
+        self._drop_pending_runs()
         self._q.put(("shutdown", None))
 
     # ---------- 内部 ----------
@@ -279,6 +313,10 @@ class Controller:
             self._on_event(kind, payload)
         except Exception:
             pass
+
+    def _emit_task(self, token: int, kind: str, payload=None):
+        """任务相关事件带上代号，UI 侧据此丢弃旧任务的残留事件。"""
+        self._emit(kind, (token, payload))
 
     def _read_line(self, deadline: float) -> Optional[str]:
         """读一行（直到 \n），带总超时"""
@@ -373,7 +411,10 @@ class Controller:
                 self._emit("log", "串口已断开")
 
             elif kind == "run":
-                lines, label, up_line, down_line, z_down = arg
+                token, lines, label, up_line, down_line, z_down = arg
+                if token != self._run_token:
+                    self._emit("log", "已跳过过期的书写任务 [%s]" % label)
+                    continue
                 self._stop.clear()
                 self._pause.clear()
                 self._pen_up_line = up_line
@@ -384,11 +425,11 @@ class Controller:
                 done = 0
                 failed = False
                 for line in lines:
-                    if self._stop.is_set():
-                        self._emit("log", "收到急停，停止后续指令")
+                    if self._stop.is_set() or token != self._run_token:
+                        self._emit("log", "收到急停/任务已失效，停止后续指令")
                         break
                     if self._port is None:
-                        self._emit("error", "未连接串口，无法发送")
+                        self._emit_task(token, "error", "未连接串口，无法发送")
                         failed = True
                         break
 
@@ -402,10 +443,10 @@ class Controller:
                                 self._pen_down = False
                                 lifted = True
                             except Exception as e:
-                                self._emit("error", str(e))
+                                self._emit_task(token, "error", str(e))
                                 failed = True
                                 break
-                        self._emit("paused", (done, total, label))
+                        self._emit_task(token, "paused", (done, total, label))
                         while (self._pause.is_set() and not self._stop.is_set()
                                and self._port is not None):
                             time.sleep(0.02)
@@ -418,22 +459,22 @@ class Controller:
                                 self._send_cmd(self._pen_down_line)
                                 self._pen_down = True
                             except Exception as e:
-                                self._emit("error", str(e))
+                                self._emit_task(token, "error", str(e))
                                 failed = True
                                 break
-                        self._emit("resumed", (done, total, label))
+                        self._emit_task(token, "resumed", (done, total, label))
 
                     try:
                         self._send_cmd(line)
                         self._track_pen(line)
                         done += 1
-                        self._emit("progress", (done, total, label))
+                        self._emit_task(token, "progress", (done, total, label))
                     except Exception as e:
-                        self._emit("error", str(e))
+                        self._emit_task(token, "error", str(e))
                         failed = True
                         break
-                if not failed and done == total:
-                    self._emit("finished", label)
+                if not failed and done == total and token == self._run_token:
+                    self._emit_task(token, "finished", label)
                     self._emit("log", "[%s] 完成，共 %d 条指令" % (label, done))
                 else:
                     self._emit("log", "[%s] 中断，已发送 %d/%d 条" % (label, done, total))
@@ -447,6 +488,9 @@ class Controller:
                         # 抬笔 = Z0.0（zOff）；抓包实测空移时 Z=0.0
                         self._port.write(b"G1G90 Z0.0F10000\n")
                         self._port.flush()
+                        # 把这抬笔指令的 ok 读掉，否则它会残留成下一条指令的应答，
+                        # 让严格一问一答的协议整体错位一格。
+                        self._read_line(time.monotonic() + 0.3)
                     except Exception:
                         pass
                 self._emit("log", "急停：已停止队列并尝试抬笔")

@@ -94,6 +94,7 @@ class App(tk.Tk):
         self._write_state = "idle"      # idle / writing / waiting / done
         self._write_page = 0            # 正在写/等待翻页的是第几页
         self._write_start = 0           # 本轮书写的起始页（从当前预览页开始）
+        self._write_token = -1           # 当前书写任务代号，用于丢弃旧任务的残留事件
         self._page_start_char = {}      # 页号 -> 该页从哪个字开始写（默认 0）
         self._start_choices = []        # 当前页可选字符在 text 中的下标
         self._char_boxes = []           # 预览画布上每个字的点击热区（画布坐标）
@@ -655,6 +656,7 @@ class App(tk.Tk):
 
     def _estop(self):
         self.ctl.emergency_stop()
+        self._write_token = -1        # 急停后所有在途任务事件都不再被采纳
         self.log(">>> 用户触发急停")
         if self._write_state in ("writing", "waiting"):
             self._write_state = "idle"
@@ -1429,6 +1431,8 @@ class App(tk.Tk):
         之前已写过的字不会重发，方便意外中断后续写。之后点“继续书写下一页”
         顺次往后（下一页默认从第 1 字开始）。不弹确认框，直接开写。
         """
+        if self._write_state == "writing":
+            return                    # 防止重复点击把整页指令排进队列
         if not self._require_conn():
             return
         if not self._apply_cfg():
@@ -1488,10 +1492,11 @@ class App(tk.Tk):
         self.lbl_hint.config(text="正在书写%s…" % where, foreground="#080")
         self.progress["value"] = 0
         self._start_page_timer()
-        self.ctl.run(lines, where,
-                     pen_up_line=gcode.pen_up(self.cfg),
-                     pen_down_line=gcode.pen_down(self.cfg),
-                     z_down=self.cfg.z_down)
+        self._write_token = self.ctl.run(
+            lines, where,
+            pen_up_line=gcode.pen_up(self.cfg),
+            pen_down_line=gcode.pen_down(self.cfg),
+            z_down=self.cfg.z_down)
         self._update_nav()
         self.log("开始书写%s（%d 条指令）" % (where, len(lines)))
 
@@ -1565,30 +1570,38 @@ class App(tk.Tk):
                 if kind == "log":
                     self.log(payload)
                 elif kind == "error":
-                    self.log("[错误] " + str(payload))
+                    token, msg = payload if isinstance(payload, tuple) else (-1, payload)
+                    self.log("[错误] " + str(msg))
                     self.lbl_status.config(text="● 出错", foreground="#c00")
                     if self._auto_conn_pending:
                         self._auto_conn_pending = False
                         self.log("开机自动连接未成功，保持未连接。"
                                  "不会重试，也不会去抢正在使用该串口的程序；"
                                  "要连就手动点“连接”。")
-                    if self._write_state == "writing":
+                    if (self._write_state == "writing"
+                            and (token == self._write_token or token == -1)):
                         # 书写中断：整批停掉，避免自动接着写下一页
                         self._write_state = "idle"
                         self._paused = False
                         self._pause_page_timer()
                         self.lbl_hint.config(text="书写中断：%s\n请排查后重新点“开始书写”。"
-                                                       % payload, foreground="#c00")
+                                                       % msg, foreground="#c00")
                         self._update_nav()
                 elif kind == "paused":
+                    token, data = payload
+                    if token != self._write_token:
+                        continue
                     self._paused = True
                     self._pause_page_timer()
                     self.lbl_hint.config(
                         text="已暂停（已发 %d / %d 条，笔已抬起）。\n"
-                             "点“继续”从暂停处接着写。" % (payload[0], payload[1]),
+                             "点“继续”从暂停处接着写。" % (data[0], data[1]),
                         foreground="#b8860b")
                     self._update_nav()
                 elif kind == "resumed":
+                    token, _data = payload
+                    if token != self._write_token:
+                        continue
                     self._paused = False
                     self._resume_page_timer()
                     self.lbl_hint.config(text="继续书写第 %d / %d 页…" % (
@@ -1602,6 +1615,7 @@ class App(tk.Tk):
                 elif kind == "disconnected":
                     self.btn_conn.config(text="连接")
                     self.lbl_status.config(text="● 未连接", foreground="#b8860b")
+                    self._write_token = -1
                     if self._write_state in ("writing", "waiting"):
                         self._write_state = "idle"
                         self._paused = False
@@ -1609,9 +1623,15 @@ class App(tk.Tk):
                         self.lbl_hint.config(text="串口已断开，书写中止。", foreground="#c00")
                         self._update_nav()
                 elif kind == "progress":
-                    done, total, _label = payload
+                    token, data = payload
+                    if token != self._write_token:
+                        continue
+                    done, total, _label = data
                     self.progress["value"] = done * 100.0 / max(1, total)
                 elif kind == "finished":
+                    token, _label = payload
+                    if token != self._write_token:
+                        continue      # 已完成/已急停的旧任务，不再触发翻页或续写
                     self.progress["value"] = 100
                     self._paused = False
                     if self._write_state == "writing":

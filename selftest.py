@@ -567,6 +567,104 @@ def test_pause_resume():
     ctl.shutdown()
 
 
+def test_task_queue():
+    """任务队列防重放：重复点“开始书写”或急停后，旧任务的整页指令不能被重放。
+
+    回归 bug：连续点开始/急停后再开始时，排队的旧 run 会在当前页写完后
+    被重新执行，且旧任务的 finished 事件会误触发翻页逻辑。
+    """
+    print("[任务队列防重放]")
+    import threading
+    import time
+
+    class _BlockPort:
+        """第一条指令处卡住，便于在任务还没开始执行时排队多个 run。"""
+        def __init__(self):
+            self.sent = []
+            self._oks = []
+            self.gate = threading.Event()
+
+        def write(self, data):
+            if not self.sent and not self.gate.is_set():
+                while not self.gate.is_set():
+                    time.sleep(0.003)
+            self.sent.append(data.decode("ascii", "ignore").strip())
+            self._oks.append(b"ok\r\n")
+
+        def flush(self): pass
+
+        def read(self, n=1):
+            if not self._oks:
+                return b""
+            buf = self._oks[0]
+            out, self._oks[0] = buf[:n], buf[n:]
+            if not self._oks[0]:
+                self._oks.pop(0)
+            return out
+
+        def close(self): pass
+
+    def make_ctl():
+        events = []
+        port = _BlockPort()
+        ctl = serial_ctl.Controller(lambda k, p: events.append((k, p)))
+        ctl._port = port
+        ctl._port_name = "FAKE"
+        return ctl, port, events
+
+    def wait_finished(events, n=1, limit=3):
+        t0 = time.time()
+        while sum(1 for k, _ in events if k == "finished") < n and time.time() - t0 < limit:
+            time.sleep(0.005)
+
+    # 1) 连续排 3 个 run，只有最后一个会执行（前面的被丢弃/失效）
+    ctl, port, events = make_ctl()
+    t1 = ctl.run(["A1"], "任务1")
+    t2 = ctl.run(["B1", "B2"], "任务2")
+    t3 = ctl.run(["C1"], "任务3")
+    check("任务代号递增", len({t1, t2, t3}) == 3, (t1, t2, t3))
+    port.gate.set()
+    wait_finished(events)
+    fins = [p for k, p in events if k == "finished"]
+    check("只执行最后一个任务", len(fins) == 1, str(fins))
+    check("执行的是最新代号", fins and fins[0][0] == t3, str(fins))
+    check("旧任务指令未发出", port.sent == ["C1"], str(port.sent))
+    # 事件带代号，UI 才能丢弃旧任务残留事件
+    check("进度/完成事件带代号",
+          all(isinstance(p, tuple) and len(p) == 2
+              for k, p in events if k in ("progress", "finished", "error",
+                                          "paused", "resumed")), str(events))
+    ctl.shutdown()
+
+    # 2) 急停后，排队中的整页指令不再被重放
+    ctl, port, events = make_ctl()
+    ctl.run(["X1", "X2", "X3"], "整页")
+    ctl.emergency_stop()
+    port.gate.set()
+    time.sleep(0.25)
+    check("急停丢弃排队任务", "X1" not in port.sent, str(port.sent))
+    check("急停不会留下完成事件",
+          not any(k == "finished" for k, _ in events), str(events))
+    time.sleep(0.2)
+    check("急停后无重放", "X1" not in port.sent, str(port.sent))
+    ctl.shutdown()
+
+    # 3) 急停后再开始：只有新任务执行，且它的 finished 才有效
+    ctl, port, events = make_ctl()
+    old = ctl.run(["OLD"], "旧任务")
+    ctl.emergency_stop()
+    port.gate.set()
+    new = ctl.run(["NEW"], "新任务")
+    wait_finished(events)
+    fins = [p for k, p in events if k == "finished"]
+    check("新任务代号不同于旧任务", new != old)
+    check("只发新任务", port.sent == ["NEW"] or "OLD" not in port.sent,
+          str(port.sent))
+    check("完成事件属于新任务",
+          len(fins) == 1 and fins[0][0] == new, str(fins))
+    ctl.shutdown()
+
+
 def test_start_page():
     """从任意页开始书写：起点=当前预览页，且越界时夹到合法范围。"""
     print("[任意页起写]")
@@ -650,6 +748,7 @@ def main():
     test_port_names()
     test_self_port()
     test_pause_resume()
+    test_task_queue()
     test_paths()
     test_font_dir_memory()  # 含界面配置(ui)读写自检
     test_start_page()
