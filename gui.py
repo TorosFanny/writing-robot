@@ -19,10 +19,20 @@ import gcode
 import paths
 from gcode import MotionConfig, stroke_travel, strokes_to_gcode
 from gfont import (GFont, Layout, clamp_start_page, missing_chars, paginate_text,
-                    text_to_strokes_multi)
+                    text_to_strokes, text_to_strokes_multi)
 from serial_ctl import Controller, scan_ports, probe_port_status, HAS_SERIAL
 
 APP_TITLE = "写字机器人控制台"
+
+# 字体预览用的候选字符池：常用汉字 + 字母数字 + 标点。
+# 随机刷新时从“字体实际拥有的字形”里抽取，保证预览一定能画出来。
+PREVIEW_CHAR_POOL = (
+    "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强决放声目许及方色春清念实材"
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    "，。！？、；：“”‘’（）《》"
+)
+PREVIEW_CHARS_PER_REFRESH = 8   # 每次随机抽几个字预览
+PREVIEW_CHARS_PER_LINE = 4      # 预览分两行，每行几个字
 
 # 字体混用固定为随机：逐字在已加载的多套字体间随机挑选，模仿人写字的字体变化
 MIX_MODE = "random"
@@ -65,6 +75,11 @@ class App(tk.Tk):
         self._save_job = None              # 延迟保存的 after 句柄
         self.fonts = []                 # 已加载的字体（可多套，用于混排）
         self.font_dir = tk.StringVar(value=paths.start_font_dir())
+        # 字体预览：当前预览的字体/字符，目录字体的加载缓存
+        self.preview_font = None
+        self.preview_text = ""
+        self._preview_from_loaded = False
+        self._font_cache = {}           # 路径 -> GFont，避免每次点选都重新读盘
         self.auto_conn_var = tk.BooleanVar(
             value=bool(paths.get_setting(paths.CFG_KEY_AUTO_CONNECT, True)))
         self._auto_conn_tried = False   # 本次启动是否已经自动试过连接
@@ -393,6 +408,7 @@ class App(tk.Tk):
                                     exportselection=False)
         self.font_list.pack(fill="both", expand=True, pady=4)
         self.font_list.bind("<Double-Button-1>", self._on_font_dblclick)
+        self.font_list.bind("<<ListboxSelect>>", self._on_font_list_select)
 
         lbtn = ttk.Frame(lcol)
         lbtn.pack(fill="x")
@@ -406,6 +422,7 @@ class App(tk.Tk):
         self.loaded_list = tk.Listbox(rcol, height=10, selectmode=tk.EXTENDED,
                                       exportselection=False)
         self.loaded_list.pack(fill="both", expand=True, pady=4)
+        self.loaded_list.bind("<<ListboxSelect>>", self._on_loaded_list_select)
 
         rbtn = ttk.Frame(rcol)
         rbtn.pack(fill="x")
@@ -414,6 +431,35 @@ class App(tk.Tk):
         ttk.Button(rbtn, text="上移", command=lambda: self._move_loaded(-1)).pack(side="left")
         ttk.Button(rbtn, text="下移", command=lambda: self._move_loaded(1)).pack(side="left",
                                                                              padx=6)
+
+        # ---- 字体预览：选中字体后按真实笔画渲染，可随机换字 ----
+        pcol = ttk.LabelFrame(mid, text="字体预览", padding=8)
+        pcol.pack(side="left", fill="y", padx=(12, 0))
+        self.lbl_preview_font = ttk.Label(pcol, text="未选择字体", foreground="#666",
+                                          wraplength=260)
+        self.lbl_preview_font.pack(anchor="w")
+        self.preview_canvas = tk.Canvas(pcol, bg="white", width=270, height=240,
+                                        highlightthickness=1,
+                                        highlightbackground="#ccc")
+        self.preview_canvas.pack(fill="both", expand=True, pady=6)
+        self.preview_canvas.bind("<Configure>", lambda e: self._draw_font_preview())
+
+        prow = ttk.Frame(pcol)
+        prow.pack(fill="x")
+        ttk.Button(prow, text="随机换字", command=self._randomize_preview,
+                   width=10).pack(side="left")
+        ttk.Button(prow, text="用写字文字", command=self._preview_write_text,
+                   width=11).pack(side="left", padx=6)
+
+        ttk.Label(pcol, text="预览字符（回车应用）:", foreground="#666").pack(
+            anchor="w", pady=(6, 0))
+        self.preview_text_var = tk.StringVar()
+        pentry = ttk.Entry(pcol, textvariable=self.preview_text_var, width=22)
+        pentry.pack(fill="x", pady=2)
+        pentry.bind("<Return>", lambda e: self._apply_preview_text())
+        self.lbl_preview_info = ttk.Label(pcol, text="", foreground="#888",
+                                          wraplength=260)
+        self.lbl_preview_info.pack(anchor="w")
 
         self.lbl_font = ttk.Label(f, text="未加载字体", foreground="#666")
         self.lbl_font.pack(anchor="w", pady=(8, 0))
@@ -425,7 +471,9 @@ class App(tk.Tk):
                        "默认字体目录是用户主目录（Linux 取 $HOME），"
                        "用“选择目录”改过的目录会自动记住，下次启动沿用；"
                        "点“默认目录”可恢复默认。\n"
-                       "环境变量 %s 只在没有记住的目录时生效。"
+                       "环境变量 %s 只在没有记住的目录时生效。\n"
+                       "字体预览：在左右任一列表点选一套字体即可查看笔画效果；"
+                       "点“随机换字”用随机字符重新预览，也可在下方输入字符后回车。"
                        % paths.ENV_FONT_DIR).pack(anchor="w", pady=6)
 
         self._scan_font_dir(remember=False)
@@ -756,6 +804,15 @@ class App(tk.Tk):
         for f in self.fonts:
             self.loaded_list.insert("end", "%s  (v%d, %d 字形)" % (
                 os.path.basename(f.path), f.version, len(f.glyphs)))
+        # 预览的字体若从混排列表里移除了，清掉预览避免显示已不存在的字体
+        if (self._preview_from_loaded and self.preview_font is not None
+                and self.preview_font not in self.fonts):
+            self.preview_font = None
+            self.preview_text = ""
+            self.preview_text_var.set("")
+            self.lbl_preview_font.config(text="未选择字体", foreground="#666")
+            self.lbl_preview_info.config(text="")
+            self._draw_font_preview()
         if not self.fonts:
             self.lbl_font.config(text="未加载字体", foreground="#666")
         else:
@@ -783,6 +840,144 @@ class App(tk.Tk):
                 self.fonts[i], self.fonts[j] = self.fonts[j], self.fonts[i]
                 self._refresh_loaded()
                 self.loaded_list.selection_set(j)
+
+    # ---------- 字体预览 ----------
+    def _on_font_list_select(self, _evt=None):
+        """点选目录里的字体：加载（带缓存）并预览。"""
+        sel = self.font_list.curselection()
+        if not sel:
+            return
+        name = self.font_list.get(sel[0])
+        if not name or name.startswith("（"):
+            return
+        self._preview_from_loaded = False
+        path = os.path.join(self.font_dir.get().strip(), name)
+        font = self._font_cache.get(path)
+        if font is None:
+            try:
+                font = GFont.load(path)
+            except Exception as e:
+                self.preview_font = None
+                self.lbl_preview_font.config(text="加载失败：%s" % e, foreground="#c00")
+                self._draw_font_preview()
+                return
+            self._font_cache[path] = font
+        self._set_preview_font(font, name)
+
+    def _on_loaded_list_select(self, _evt=None):
+        """点选已加载的混排字体：预览该套字体。"""
+        sel = self.loaded_list.curselection()
+        if not sel:
+            return
+        i = sel[0]
+        if 0 <= i < len(self.fonts):
+            self._preview_from_loaded = True
+            self._set_preview_font(self.fonts[i])
+
+    def _set_preview_font(self, font, name=None):
+        self.preview_font = font
+        label = name or os.path.basename(font.path)
+        self.lbl_preview_font.config(
+            text="%s（v%d，%d 字形）" % (label, font.version, len(font.glyphs)),
+            foreground="#080")
+        self._randomize_preview()
+
+    def _randomize_preview(self):
+        """从字体实际拥有的字形里随机抽一组字符预览（每次不同）。"""
+        font = self.preview_font
+        if font is None:
+            self.preview_text = ""
+            self.preview_text_var.set("")
+            self._draw_font_preview()
+            return
+        pool = [ch for ch in PREVIEW_CHAR_POOL if font.has(ch)]
+        if len(pool) < PREVIEW_CHARS_PER_REFRESH:
+            # 冷门字体：补足它自己拥有的可打印字形
+            for cp in sorted(font.glyphs):
+                try:
+                    ch = chr(cp)
+                except ValueError:
+                    continue
+                if ch.isprintable() and ch not in pool:
+                    pool.append(ch)
+        n = min(PREVIEW_CHARS_PER_REFRESH, len(pool))
+        chars = random.sample(pool, n) if n else []
+        self.preview_text = "".join(chars)
+        self.preview_text_var.set(self.preview_text)
+        self._draw_font_preview()
+
+    def _apply_preview_text(self):
+        """回车应用输入框里自定义的预览字符。"""
+        self.preview_text = self.preview_text_var.get().strip()
+        self._draw_font_preview()
+
+    def _preview_write_text(self):
+        """取写字页的文字（去掉空白）作为预览字符。"""
+        text = self.text_box.get("1.0", "end-1c")
+        chars = [ch for ch in text if not ch.isspace()][:PREVIEW_CHARS_PER_REFRESH]
+        if not chars:
+            return
+        self.preview_text = "".join(chars)
+        self.preview_text_var.set(self.preview_text)
+        self._draw_font_preview()
+
+    def _draw_font_preview(self):
+        """用真实笔画在预览画布上渲染当前字符；画布尺寸变化时会重画。"""
+        if not hasattr(self, "preview_canvas"):
+            return
+        c = self.preview_canvas
+        c.delete("all")
+        w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
+        if w <= 2 or h <= 2:
+            return
+        font = self.preview_font
+        if font is None:
+            c.create_text(w // 2, h // 2, text="请在左侧列表点选一套字体",
+                          fill="#888")
+            return
+        text = self.preview_text
+        if not text:
+            c.create_text(w // 2, h // 2, text="（没有可预览的字符）", fill="#888")
+            return
+
+        # 分行渲染：每行独立排版，避免一次排太长被缩得看不清
+        strokes = []
+        lines = [text[i:i + PREVIEW_CHARS_PER_LINE]
+                 for i in range(0, len(text), PREVIEW_CHARS_PER_LINE)]
+        for i, line in enumerate(lines):
+            lay = Layout(size=10.0, origin_x=0.0,
+                         origin_y=i * 14.0, tracking=1.5, line_height=14.0)
+            strokes.extend(text_to_strokes(line, font, lay))
+        if not strokes:
+            c.create_text(w // 2, h // 2, text="字体缺少这些字符", fill="#888")
+            return
+
+        xs = [p[0] for s in strokes for p in s.points]
+        ys = [p[1] for s in strokes for p in s.points]
+        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+        pad = 16
+        sc = min((w - 2 * pad) / max(1e-6, xmax - xmin),
+                 (h - 2 * pad) / max(1e-6, ymax - ymin))
+        ox = pad + (w - 2 * pad - (xmax - xmin) * sc) / 2
+        oy = pad + (h - 2 * pad - (ymax - ymin) * sc) / 2
+
+        def tx(x):
+            return ox + (x - xmin) * sc
+
+        def ty(y):
+            return oy + (y - ymin) * sc
+
+        for s in strokes:
+            pts = []
+            for (x, y) in s.points:
+                pts.extend((tx(x), ty(y)))
+            if len(pts) >= 4:
+                c.create_line(*pts, fill="#1f6feb", width=1.8,
+                              capstyle="round", joinstyle="round")
+        self.lbl_preview_info.config(
+            text="%d 字符 · %d 笔%s" % (
+                len(text), len(strokes),
+                "（部分缺字）" if any(not font.has(ch) for ch in text) else ""))
 
     # ---------- 排版 ----------
     def _make_layout(self):
