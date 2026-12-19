@@ -68,8 +68,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1080x700")
-        self.minsize(960, 620)
+        self.geometry("1180x860")
+        self.minsize(1000, 700)
 
         self.cfg = MotionConfig()
         self._ui_cache = paths.load_ui()   # 上次保存的界面配置，启动时只读一次
@@ -171,6 +171,9 @@ class App(tk.Tk):
         for key in self.PERSIST_KEYS:
             getattr(self, key + "_var").trace_add("write", self._schedule_save)
         self.text_box.bind("<KeyRelease>", self._schedule_save)
+        self.text_box.bind("<KeyRelease>", self._update_text_status, add="+")
+        self.text_box.bind("<KeyRelease>", lambda e: self._text_search(jump=False),
+                           add="+")
         # 串口/波特率仍用原有扁平键，波特率改了就记住（不必等到连接成功）
         self.baud_var.trace_add("write", lambda *_a: paths.set_setting(
             paths.CFG_KEY_BAUD, str(self.baud_var.get())))
@@ -284,13 +287,59 @@ class App(tk.Tk):
         f = ttk.Frame(nb, padding=12)
         nb.add(f, text="  写字  ")
 
-        left = ttk.Frame(f)
-        left.pack(side="left", fill="y")
+        # 文字区加大后，下方控件会整体下移；用滚动容器保证它们仍可访问
+        holder = ttk.Frame(f)
+        holder.pack(side="left", fill="y")
+        self._write_canvas = tk.Canvas(holder, highlightthickness=0, width=1,
+                                       yscrollincrement=24)
+        lsb = ttk.Scrollbar(holder, orient="vertical",
+                            command=self._write_canvas.yview)
+        self._write_canvas.configure(yscrollcommand=lsb.set)
+        lsb.pack(side="right", fill="y")
+        self._write_canvas.pack(side="left", fill="y", expand=True)
+        left = ttk.Frame(self._write_canvas)
+        self._write_left = left
+        self._write_canvas.create_window((0, 0), window=left, anchor="nw")
+        left.bind("<Configure>", self._on_write_left_configure)
 
-        ttk.Label(left, text="要写的文字:").pack(anchor="w")
-        self.text_box = tk.Text(left, width=32, height=6, wrap="char")
-        self.text_box.pack(fill="y", pady=4)
+        hdr = ttk.Frame(left)
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="要写的文字:").pack(side="left")
+        ttk.Label(hdr, text="Ctrl+A 全选 · Ctrl+F 查找 · 右键菜单 · Ctrl+Z 撤销",
+                  foreground="#888").pack(side="left", padx=6)
+
+        editor = ttk.Frame(left)
+        editor.pack(fill="x", pady=4)
+        tools = ttk.Frame(editor)
+        tools.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(tools, text="查找:").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(tools, textvariable=self.search_var, width=12)
+        self.search_entry.pack(side="left", padx=3)
+        ttk.Button(tools, text="上一个", width=7,
+                   command=lambda: self._text_search_jump(-1)).pack(side="left")
+        ttk.Button(tools, text="下一个", width=7,
+                   command=lambda: self._text_search_jump(1)).pack(side="left", padx=3)
+        self.lbl_search_info = ttk.Label(tools, text="", foreground="#b8860b", width=8)
+        self.lbl_search_info.pack(side="left", padx=3)
+        ttk.Button(tools, text="全选", width=6,
+                   command=self._text_select_all).pack(side="left", padx=(6, 0))
+        ttk.Button(tools, text="清空", width=6,
+                   command=self._text_clear).pack(side="left", padx=3)
+
+        self.text_box = tk.Text(editor, width=52, height=16, wrap="none", undo=True,
+                                exportselection=False)
+        ysb = ttk.Scrollbar(editor, orient="vertical", command=self.text_box.yview)
+        xsb = ttk.Scrollbar(editor, orient="horizontal", command=self.text_box.xview)
+        self.text_box.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.text_box.grid(row=1, column=0, sticky="nsew")
+        ysb.grid(row=1, column=1, sticky="ns")
+        xsb.grid(row=2, column=0, sticky="ew")
+        editor.columnconfigure(0, weight=1)
+        self.lbl_text_status = ttk.Label(editor, text="", foreground="#888")
+        self.lbl_text_status.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self.text_box.insert("1.0", str(self._saved("text", "你好")))
+        self._init_text_editor()
 
         page = ttk.LabelFrame(left, text="页面与排版（行距/字高自动计算）", padding=8)
         page.pack(fill="x", pady=6)
@@ -403,6 +452,201 @@ class App(tk.Tk):
 
         self._update_layout_info()
         self._update_nav()
+        self._bind_write_wheel()
+
+    # ---------- 写字页文字编辑框 ----------
+    def _on_write_left_configure(self, _e=None):
+        """左栏内容变化（含首次布局）时同步滚动区域与可视宽度。"""
+        cv = self._write_canvas
+        cv.configure(scrollregion=cv.bbox("all"))
+        w = self._write_left.winfo_reqwidth()
+        if w > cv.winfo_width():
+            cv.configure(width=w)
+
+    def _bind_write_wheel(self):
+        """鼠标滚轮滚整个左栏；文本框自己有滚动条，交给它自己处理。"""
+        cv = self._write_canvas
+
+        def on_wheel(e):
+            if getattr(e, "num", 0) == 4:
+                d = -1
+            elif getattr(e, "num", 0) == 5:
+                d = 1
+            else:
+                d = -1 if getattr(e, "delta", 0) > 0 else 1
+            cv.yview_scroll(d, "units")
+            return "break"
+
+        def walk(w):
+            if w is self.text_box:
+                return                       # 文本框内滚轮只滚文本内容
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                w.bind(ev, on_wheel, add="+")
+            for c in w.winfo_children():
+                walk(c)
+
+        walk(self._write_left)
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            cv.bind(ev, on_wheel)
+
+    def _init_text_editor(self):
+        """快捷键、右键菜单、搜索高亮与状态栏。"""
+        box = self.text_box
+        box.tag_configure("search_hit", background="#ffe08a")
+        box.tag_configure("search_cur", background="#f5a623")
+        box.tag_raise("sel")
+        self._search_matches = []
+        self._search_pos = -1
+        self.search_var.trace_add("write", lambda *_a: self._text_search(jump=True))
+
+        box.bind("<Control-a>", self._text_select_all)
+        box.bind("<Control-f>", lambda e: self._text_focus_search())
+        box.bind("<Control-z>", lambda e: self._text_undo())
+        box.bind("<Control-y>", lambda e: self._text_redo())
+        box.bind("<Button-3>", self._text_popup)
+        self.bind("<Control-f>", self._on_ctrl_f)     # 焦点不在文本框时也能唤起查找
+        self.search_entry.bind("<Return>", lambda e: self._text_search_jump(1))
+        self.search_entry.bind("<Shift-Return>", lambda e: self._text_search_jump(-1))
+        self.search_entry.bind("<Escape>", self._text_close_search)
+        self.search_entry.bind("<Control-a>",
+                               lambda e: (self.search_entry.select_range(0, "end"),
+                                          "break")[1])
+
+        menu = tk.Menu(self, tearoff=False)
+        menu.add_command(label="撤销  Ctrl+Z", command=self._text_undo)
+        menu.add_command(label="重做  Ctrl+Y", command=self._text_redo)
+        menu.add_separator()
+        menu.add_command(label="剪切  Ctrl+X", command=self._text_cut)
+        menu.add_command(label="复制  Ctrl+C", command=self._text_copy)
+        menu.add_command(label="粘贴  Ctrl+V", command=self._text_paste)
+        menu.add_separator()
+        menu.add_command(label="全选  Ctrl+A", command=self._text_select_all)
+        menu.add_command(label="查找  Ctrl+F", command=self._text_focus_search)
+        menu.add_separator()
+        menu.add_command(label="清空", command=self._text_clear)
+        self._text_menu = menu
+        self._update_text_status()
+
+    def _on_ctrl_f(self, _e=None):
+        try:
+            if self.nb.index(self.nb.select()) != 0:
+                return
+        except tk.TclError:
+            return
+        self._text_focus_search()
+        return "break"
+
+    def _text_focus_search(self, _e=None):
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+        return "break"
+
+    def _text_close_search(self, _e=None):
+        self.search_var.set("")
+        self.text_box.focus_set()
+        return "break"
+
+    def _after_text_change(self):
+        self._update_text_status()
+        self._text_search(jump=False)
+        self._schedule_save()
+
+    def _update_text_status(self, *_a):
+        txt = self.text_box.get("1.0", "end-1c")
+        self.lbl_text_status.config(
+            text="共 %d 字 · %d 行" % (len(txt.replace("\n", "")),
+                                     txt.count("\n") + 1))
+
+    def _text_select_all(self, _e=None):
+        box = self.text_box
+        box.focus_set()
+        box.tag_remove("sel", "1.0", "end")
+        box.tag_add("sel", "1.0", "end-1c")
+        box.mark_set("insert", "1.0")
+        box.see("1.0")
+        return "break"
+
+    def _text_undo(self, _e=None):
+        try:
+            self.text_box.edit_undo()
+        except tk.TclError:
+            pass
+        self._after_text_change()
+        return "break"
+
+    def _text_redo(self, _e=None):
+        try:
+            self.text_box.edit_redo()
+        except tk.TclError:
+            pass
+        self._after_text_change()
+        return "break"
+
+    def _text_cut(self):
+        self.text_box.focus_set()
+        self.text_box.event_generate("<<Cut>>")
+        self._after_text_change()
+
+    def _text_copy(self):
+        self.text_box.focus_set()
+        self.text_box.event_generate("<<Copy>>")
+
+    def _text_paste(self):
+        self.text_box.focus_set()
+        self.text_box.event_generate("<<Paste>>")
+        self._after_text_change()
+
+    def _text_clear(self):
+        self.text_box.delete("1.0", "end")
+        self._after_text_change()
+
+    def _text_popup(self, e):
+        self.text_box.focus_set()
+        try:
+            self._text_menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self._text_menu.grab_release()
+        return "break"
+
+    def _text_search(self, jump=False, *_a):
+        """高亮所有匹配；jump=True 时定位到第一个。"""
+        box = self.text_box
+        box.tag_remove("search_hit", "1.0", "end")
+        box.tag_remove("search_cur", "1.0", "end")
+        needle = self.search_var.get()
+        self._search_matches = []
+        self._search_pos = -1
+        if not needle:
+            self.lbl_search_info.config(text="")
+            return
+        idx = "1.0"
+        while True:
+            idx = box.search(needle, idx, stopindex="end", nocase=1)
+            if not idx:
+                break
+            end = "%s+%dc" % (idx, len(needle))
+            self._search_matches.append((idx, end))
+            box.tag_add("search_hit", idx, end)
+            idx = end
+        n = len(self._search_matches)
+        self.lbl_search_info.config(text="%d 处" % n if n else "无匹配")
+        if n and jump:
+            self._text_search_jump(1)
+
+    def _text_search_jump(self, delta):
+        n = len(self._search_matches)
+        if not n:
+            self.lbl_search_info.config(text="无匹配")
+            return
+        box = self.text_box
+        box.tag_remove("search_cur", "1.0", "end")
+        self._search_pos = (self._search_pos + delta) % n
+        s, e = self._search_matches[self._search_pos]
+        box.tag_add("search_cur", s, e)
+        box.mark_set("insert", s)
+        box.see(s)
+        self.lbl_search_info.config(text="%d / %d" % (self._search_pos + 1, n))
+        return "break"
 
     # ---------- 字体 ----------
     def _build_tab_font(self, nb):
