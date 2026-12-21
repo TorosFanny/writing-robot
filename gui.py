@@ -247,6 +247,9 @@ class App(tk.Tk):
                                                                  pady=3, sticky="ew")
         ttk.Button(left, text="回原点", command=self._home).grid(row=6, column=0,
                                                                 columnspan=3, pady=3, sticky="ew")
+        ttk.Button(left, text="当前 XY 设为原点",
+                   command=self._set_origin_xy).grid(row=7, column=0, columnspan=3,
+                                                     pady=3, sticky="ew")
 
         right = ttk.LabelFrame(f, text="运动参数", padding=10)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
@@ -279,6 +282,7 @@ class App(tk.Tk):
         ttk.Label(right, foreground="#888", justify="left",
                   text="提示：坐标为绝对坐标(G90)，单位 mm。\n"
                        "抓包实测：抬笔 Z0.0 / 落笔 Z6.0，写字 F8000。\n"
+                       "“当前 XY 设为原点”= G92 X0 Y0，只把当前 X/Y 设为工作原点，Z 不变。\n"
                        "不确定时先抬笔再点动，避免笔尖拖墨。").grid(
             row=len(rows) + 4, column=0, columnspan=2, sticky="w", pady=(14, 0))
 
@@ -931,6 +935,16 @@ class App(tk.Tk):
     def _home(self):
         if self._require_conn():
             self.ctl.run([gcode.pen_up(self.cfg), gcode.home()], "回原点")
+
+    def _set_origin_xy(self):
+        """把当前位置设为 XY 工作原点（G92）；Z 轴坐标保持不变。"""
+        if not self._require_conn():
+            return
+        # 只带 X0 Y0，不带 Z：G92 不带 Z 时 Z 的工作坐标不受影响，
+        # 不会把当前笔高误设成 0。
+        self.ctl.run(["G92 X0 Y0"], "XY 设为原点")
+        self.log("已发送 G92 X0 Y0：当前 XY 设为工作原点 (0, 0)，Z 轴坐标不变；"
+                 "之后“回原点”和绝对坐标都以该点为基准。")
 
     def _send_one(self):
         if not self._require_conn():
